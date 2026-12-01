@@ -90,8 +90,20 @@ fn encrypt_with_salt(
     Ok(())
 }
 
+const WRONG_PASSPHRASE: &str =
+    "Decryption failed: incorrect passphrase, or the start of the video is damaged";
+
 /// The caller has consumed the magic. Size includes the magic and salt.
-pub fn decrypt(mut input: impl Read, size: u64, password: &str, mut zip: impl Write) -> Result<()> {
+///
+/// Each candidate passphrase is tried on the first record. The first one that
+/// authenticates decrypts the rest, so a later failure means damaged data, not a
+/// wrong passphrase.
+pub fn decrypt(
+    mut input: impl Read,
+    size: u64,
+    candidates: &[&str],
+    mut zip: impl Write,
+) -> Result<()> {
     let aad = associated_data(size);
     let mut remaining = size
         .checked_sub(HEADER_SIZE)
@@ -99,10 +111,11 @@ pub fn decrypt(mut input: impl Read, size: u64, password: &str, mut zip: impl Wr
     if remaining < TAG_SIZE as u64 {
         return Err("Missing authentication tag".into());
     }
+    let records = remaining.div_ceil(CHUNK_SIZE + TAG_SIZE as u64);
     let mut salt = [0; SALT_SIZE];
     input.read_exact(&mut salt)?;
-    let cipher = cipher(password, &salt)?;
     let mut buffer = Zeroizing::new(vec![0; CHUNK_SIZE as usize]);
+    let mut active: Option<Aes256Gcm> = None;
     let mut index = 0;
     loop {
         let record_size = remaining.min(CHUNK_SIZE + TAG_SIZE as u64);
@@ -113,9 +126,29 @@ pub fn decrypt(mut input: impl Read, size: u64, password: &str, mut zip: impl Wr
         let mut tag = Tag::default();
         input.read_exact(chunk)?;
         input.read_exact(&mut tag)?;
-        cipher
-            .decrypt_in_place_detached(&chunk_nonce(index).into(), &aad, chunk, &tag)
-            .map_err(|_| "Decryption failed: incorrect password or corrupted data")?;
+        let nonce = chunk_nonce(index).into();
+        match &active {
+            Some(cipher) => cipher
+                .decrypt_in_place_detached(&nonce, &aad, chunk, &tag)
+                .map_err(|_| damaged(index, records))?,
+            None => {
+                let sealed = chunk.to_vec();
+                for password in candidates {
+                    chunk.copy_from_slice(&sealed);
+                    let candidate = cipher(password, &salt)?;
+                    if candidate
+                        .decrypt_in_place_detached(&nonce, &aad, chunk, &tag)
+                        .is_ok()
+                    {
+                        active = Some(candidate);
+                        break;
+                    }
+                }
+                if active.is_none() {
+                    return Err(WRONG_PASSPHRASE.into());
+                }
+            }
+        }
         zip.write_all(chunk)?;
         remaining -= record_size;
         if remaining == 0 {
@@ -123,6 +156,16 @@ pub fn decrypt(mut input: impl Read, size: u64, password: &str, mut zip: impl Wr
         }
         index += 1;
     }
+}
+
+fn damaged(index: u64, records: u64) -> Box<dyn std::error::Error> {
+    format!(
+        "The backup data is damaged at chunk {} of {records}. The passphrase is correct, \
+         but the video changed after it was created, for example by re-encoding at a lower \
+         quality. Try a higher-quality download.",
+        index + 1
+    )
+    .into()
 }
 
 /// The caller has consumed the v1 magic and bounded the ciphertext length.
@@ -137,7 +180,7 @@ pub fn decrypt_v1(data: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
             &data[SALT_SIZE + 12..],
         )
         .map(Zeroizing::new)
-        .map_err(|_| "Decryption failed: incorrect password or corrupted data".into())
+        .map_err(|_| "Decryption failed: incorrect passphrase or damaged data".into())
 }
 
 #[cfg(test)]
@@ -180,7 +223,7 @@ mod tests {
         decrypt(
             &ciphertext[MAGIC.len()..],
             ciphertext.len() as u64,
-            "correct horse",
+            &["correct horse"],
             &mut recovered,
         )?;
         assert_eq!(recovered, plaintext);
@@ -219,7 +262,7 @@ mod tests {
         let payload_size = encrypted_size(size)?;
         assert_eq!(encrypted.metadata()?.len(), payload_size);
         encrypted.seek(SeekFrom::Start(MAGIC.len() as u64))?;
-        decrypt(encrypted, payload_size, "test-only", std::io::sink())
+        decrypt(encrypted, payload_size, &["test-only"], std::io::sink())
     }
 
     #[test]
@@ -231,19 +274,77 @@ mod tests {
         assert_eq!(size, ciphertext.len() as u64);
         let mut recovered = Vec::new();
         let body = &ciphertext[MAGIC.len()..];
-        decrypt(body, size, "test-only", &mut recovered)?;
+        decrypt(body, size, &["test-only"], &mut recovered)?;
         assert_eq!(recovered, data);
-        assert!(decrypt(body, size, "wrong", std::io::sink()).is_err());
-        assert!(decrypt(&body[..body.len() - 1], size, "test-only", std::io::sink()).is_err());
-        assert!(decrypt(body, size - 1, "test-only", std::io::sink()).is_err());
+        assert!(decrypt(body, size, &["wrong"], std::io::sink()).is_err());
+        assert!(decrypt(
+            &body[..body.len() - 1],
+            size,
+            &["test-only"],
+            std::io::sink()
+        )
+        .is_err());
+        assert!(decrypt(body, size - 1, &["test-only"], std::io::sink()).is_err());
         *ciphertext.last_mut().unwrap() ^= 1;
         assert!(decrypt(
             &ciphertext[MAGIC.len()..],
             size,
-            "test-only",
+            &["test-only"],
             std::io::sink()
         )
         .is_err());
+        Ok(())
+    }
+
+    fn sealed(len: usize) -> Result<(Vec<u8>, u64)> {
+        let data = vec![7; len];
+        let mut ciphertext = Vec::new();
+        encrypt(&data[..], len as u64, "right", &mut ciphertext)?;
+        Ok((
+            ciphertext[MAGIC.len()..].to_vec(),
+            encrypted_size(len as u64)?,
+        ))
+    }
+
+    #[test]
+    fn damage_after_the_first_chunk_is_not_blamed_on_the_passphrase() -> Result<()> {
+        let (mut body, size) = sealed(CHUNK_SIZE as usize + 100)?;
+        let last = body.len() - 1;
+        body[last] ^= 1;
+        let error = decrypt(&body[..], size, &["right"], std::io::sink()).unwrap_err();
+        assert!(
+            error.to_string().contains("damaged at chunk 2 of 2"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("passphrase is correct"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn first_chunk_failure_mentions_the_passphrase() -> Result<()> {
+        let (body, size) = sealed(100)?;
+        let error = decrypt(&body[..], size, &["wrong"], std::io::sink()).unwrap_err();
+        assert!(
+            error.to_string().contains("incorrect passphrase"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn later_candidates_are_tried_on_the_original_ciphertext() -> Result<()> {
+        let (body, size) = sealed(CHUNK_SIZE as usize + 100)?;
+        let mut recovered = Vec::new();
+        decrypt(
+            &body[..],
+            size,
+            &["wrong", "also wrong", "right"],
+            &mut recovered,
+        )?;
+        assert_eq!(recovered, vec![7; CHUNK_SIZE as usize + 100]);
         Ok(())
     }
 }

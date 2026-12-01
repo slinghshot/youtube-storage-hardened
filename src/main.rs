@@ -129,7 +129,7 @@ fn run() -> Result<()> {
                 input.read_exact(&mut magic)?;
                 if &magic == encryption::MAGIC {
                     let secret = password("Backup passphrase: ", piped)?;
-                    encryption::decrypt(input, size, &secret, &mut zip)?;
+                    encryption::decrypt(input, size, &[&secret], &mut zip)?;
                     return Ok(true);
                 }
                 if &magic == encryption::V1_MAGIC {
