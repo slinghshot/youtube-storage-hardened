@@ -13,46 +13,32 @@ use std::{
 use walkdir::WalkDir;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
-/// Why one path component can't be stored portably, if it can't.
+/// Why one path component can't be stored, if it can't. Any other name Linux allows is fine.
 fn check_component(part: &str) -> std::result::Result<(), &'static str> {
-    let stem = part
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    if part.is_empty() {
-        Err("is empty")
-    } else if part.ends_with(['.', ' ']) {
-        Err("ends with a dot or a space")
-    } else if part.contains(['\\', ':', '<', '>', '"', '|', '?', '*']) {
-        Err("contains one of \\ : < > \" | ? *")
-    } else if part.chars().any(char::is_control) {
-        Err("contains a control character")
-    } else if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(prefix).is_some_and(|s| {
-            s.len() == 1 && s.as_bytes()[0].is_ascii_digit() || matches!(s, "¹" | "²" | "³")
-        })
-    }) {
-        Err("is a reserved device name on Windows")
-    } else {
-        Ok(())
+    match part {
+        "" => Err("is empty"),
+        "." | ".." => Err("is . or .."),
+        _ if part.contains('\0') => Err("contains a NUL character"),
+        // Most ZIP tools, the zip crate included, read a backslash as a folder separator.
+        _ if part.contains('\\') => {
+            Err("contains a backslash, which ZIP tools read as a folder separator")
+        }
+        _ => Ok(()),
     }
 }
 
-/// Check a `/`-separated archive name. The error explains which part is unsupported.
-fn portable_name(name: &str) -> std::result::Result<(), String> {
+/// The relative path for a `/`-separated archive name. The error explains which part is
+/// not allowed. Each part becomes exactly one path component, so the path stays inside the
+/// restore folder.
+fn entry_path(name: &str) -> std::result::Result<PathBuf, String> {
     let parts: Vec<_> = name.strip_suffix('/').unwrap_or(name).split('/').collect();
     if name.len() > 4096 || parts.len() > 64 {
         return Err("the path is too long or too deeply nested".into());
     }
-    for part in parts {
+    for part in &parts {
         check_component(part).map_err(|reason| format!("the name {part:?} {reason}"))?;
     }
-    Ok(())
+    Ok(parts.iter().collect())
 }
 
 /// The source tree, resolved once.
@@ -81,7 +67,7 @@ fn open_source(input: &Path) -> Result<Source> {
     })
 }
 
-/// The archive name for a walked entry, after the portability and file-type checks.
+/// The archive name for a walked entry, after the name and file-type checks.
 fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
     let path = entry.path();
     let name = path
@@ -89,11 +75,8 @@ fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
         .to_str()
         .ok_or_else(|| format!("Cannot back up {path:?}: the name is not valid UTF-8"))?
         .to_owned();
-    portable_name(&name).map_err(|reason| {
-        format!(
-            "Cannot back up {path:?}: {reason}. Backups must restore on Windows, macOS \
-             and Linux, so rename it or move it out of the folder."
-        )
+    entry_path(&name).map_err(|reason| {
+        format!("Cannot back up {path:?}: {reason}. Rename it or move it out of the folder.")
     })?;
     let kind = entry.file_type();
     if !kind.is_dir() && !kind.is_file() {
@@ -331,11 +314,8 @@ fn extract_entries(
                 }
             }
         } else {
-            portable_name(&name)
-                .map_err(|reason| format!("Unsafe path in backup {name:?}: {reason}"))?;
-            entry
-                .enclosed_name()
-                .ok_or_else(|| format!("Unsafe path in backup {name:?}"))?
+            entry_path(&name)
+                .map_err(|reason| format!("Unsafe path in backup {name:?}: {reason}"))?
         };
         let path: PathBuf = output.join(relative);
         if entry.is_symlink() {
@@ -480,6 +460,57 @@ mod tests {
     }
 
     #[test]
+    fn new_backups_keep_names_that_linux_allows() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let names = [
+            "aux.c",
+            "CON",
+            "notes: draft.txt",
+            "what?.txt",
+            "trailing.",
+            "trailing ",
+            "tab\tname",
+        ];
+        fs::create_dir_all(source.join("C:"))?;
+        fs::write(source.join("C:/inner.txt"), b"drive-like folder")?;
+        for name in names {
+            fs::write(source.join(name), name)?;
+        }
+        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let out = temp.path().join("out");
+        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        for name in names {
+            assert_eq!(fs::read_to_string(out.join("source").join(name))?, name);
+        }
+        assert_eq!(
+            fs::read(out.join("source/C:/inner.txt"))?,
+            b"drive-like folder"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn new_restores_refuse_unsafe_names() -> Result<()> {
+        for name in [
+            "a/../../escape.txt",
+            "../up.txt",
+            "/abs.txt",
+            "a/./b",
+            "a//b",
+        ] {
+            let temp = tempfile::tempdir()?;
+            let out = temp.path().join("out");
+            let error = restore(archive(&[name])?, &out, None, u64::MAX, false, MAX_ENTRIES)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Unsafe path"), "{name}: {error}");
+            assert!(!out.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_restore_keeps_names_that_linux_allows() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let out = temp.path().join("out");
@@ -547,22 +578,39 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("source");
         fs::create_dir_all(source.join("deep"))?;
-        fs::write(source.join("deep").join("aux.c"), b"x")?;
+        fs::write(source.join("deep").join("back\\slash"), b"x")?;
         let error = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("aux.c") && error.contains("reserved device name"),
+            error.contains("deep/back\\\\slash") && error.contains("backslash"),
             "{error}"
         );
         Ok(())
     }
 
     #[test]
-    fn validates_portable_archive_names() {
-        for name in ["../notes", "CON.txt", "/notes", "dir/file:stream", "file."] {
-            assert!(portable_name(name).is_err());
+    fn validates_archive_names() -> std::result::Result<(), String> {
+        for name in [
+            "../notes",
+            "/notes",
+            "a//b",
+            "a/./b",
+            "dir\\file",
+            "nul\0byte",
+        ] {
+            assert!(entry_path(name).is_err(), "{name:?}");
         }
-        assert!(portable_name("folder/notes.txt").is_ok());
+        for name in [
+            "folder/notes.txt",
+            "folder/",
+            "CON.txt",
+            "dir/file:stream",
+            "file.",
+        ] {
+            assert!(entry_path(name).is_ok(), "{name:?}");
+        }
+        assert_eq!(entry_path("a/b/")?, Path::new("a/b"));
+        Ok(())
     }
 }
