@@ -14,7 +14,7 @@ cargo build --release --locked
 
 Open the built executable with no arguments to launch the desktop interface. The GUI requires Python 3 with Tk and FFmpeg on PATH. On macOS and Linux it runs `python3`. On Windows it runs `pythonw`, or the `pyw` launcher that the python.org installer provides. Without a desktop session, running the binary with no arguments prints help. CLI commands require only the binary and FFmpeg at runtime.
 
-In **Create backup**, choose a file or folder, the output MP4, and optionally a local soundtrack. Enter and confirm your passphrase, then select **Create backup**. In **Restore backup**, choose the video and the parent directory for the new restore folder. You can edit the suggested folder name before selecting **Restore files**. The GUI supports passphrase-encrypted backups. Use the CLI for legacy ZIP recovery or custom restore limits.
+In **Create backup**, choose a file or folder, the output MP4, and optionally a local soundtrack. Enter and confirm your passphrase, then select **Create backup**. In **Restore backup**, choose the video and the parent directory for the new restore folder. You can edit the suggested folder name before selecting **Restore files**. Both tabs accept an optional temporary folder (see [Disk space and temporary files](#disk-space-and-temporary-files)). **Cancel** stops a running job and removes its partial output. The GUI supports passphrase-encrypted backups. Use the CLI for legacy ZIP recovery or custom restore limits.
 
 ## Create and restore a backup
 
@@ -35,17 +35,23 @@ Compression prompts for a passphrase twice on the terminal. It encrypts the comp
 
 Choose a trusted output parent directory and a new destination name. On Unix, the restore root is owner-only and files are created with mode 0600. Windows permissions inherit from the parent directory. Backups support regular files and directories whose names are valid on Windows, macOS and Linux. Links and special files are unsupported. The error names the file to rename or move. Avoid modifying the source tree during compression.
 
-New backups use ZIP64 and have no fixed archive, expanded-data, or video file size cap. They support up to 4,096 entries. Archive processing uses fixed-size buffers and private temporary files in the system temporary directory. Compression needs space for the temporary ZIP and output MP4. Encrypted chunks go directly to the video encoder. Restore needs space for the temporary ZIP and extracted files. The temporary ZIP contains plaintext. Use a temporary directory on an encrypted volume when the files require encryption at rest.
+New backups use ZIP64 and have no fixed archive, expanded-data, or video file size cap. They hold up to 250,000 files and folders. Restores accept the same by default, or 4,096 for `--legacy`; `--max-entries` raises either limit. Archive processing uses fixed-size buffers. Encrypted chunks go directly to the video encoder.
 
-Decode accepts local MP4/MOV and Matroska/WebM, with a frame limit of 8,294,400 pixels. Set `--decode-timeout-secs` to raise the default 1,800-second timeout for long jobs. Use `--max-restore-bytes` to enforce an upper bound on extracted bytes. At 30 fps each hour carries about 778 MB of payload before encryption overhead. The video platform's upload and duration limits still apply.
+Decode accepts local MP4/MOV and Matroska/WebM, with a frame limit of 8,294,400 pixels. Until the passphrase is verified, decoding may take up to 600 seconds. After that it continues as long as FFmpeg produces a frame at least every 300 seconds, however long the video. Time spent typing the passphrase doesn't count. `--decode-timeout-secs` sets a hard limit on top. Use `--max-restore-bytes` to enforce an upper bound on extracted bytes. At 30 fps each hour carries about 778 MB of payload before encryption overhead. The video platform's upload and duration limits still apply.
 
 Existing `YTSTORE1` encrypted videos remain readable and retain their original 64 MiB encrypted payload limit.
+
+## Disk space and temporary files
+
+Both commands keep the complete ZIP in a temporary file. Compression needs space for it and for the output MP4. Restore needs space for it and for the extracted files. Both commands check free space before asking for the passphrase, and restore checks the destination again before extracting.
+
+The temporary ZIP contains plaintext. By default it goes to the system temporary folder (`TMPDIR` on macOS and Linux, `TEMP` on Windows). On many Linux systems that folder is in RAM and limited to about half of it. Use `--temp-dir` to choose another folder, for example on a larger disk, or on an encrypted volume when the files require encryption at rest. The temporary folder can't be inside the folder being backed up.
 
 ## Will a backup survive the upload?
 
 Each bit is stored as a 4×4 block in a 1280×720 frame. Backups have no error correction yet, so a single wrong bit makes the restore fail. In local tests that imitated platform re-encoding (VP9, AV1 and H.264 at typical 720p and 1080p bitrates), most re-encoded copies had a few wrong bits and could not be restored. Only copies upscaled to 4K at high bitrates restored. Download the highest quality available, and test the restore while you still have the original files.
 
-Use at most 60 fps (`--fps`, default 30). Platforms drop frames above that, and a dropped or duplicated frame destroys the backup.
+Use at most 60 fps (`--fps`, default 30). Platforms drop frames above that, and a dropped or duplicated frame destroys the backup. If `ffprobe` is installed, restore warns when the downloaded video's frame rate differs from the backup's.
 
 When a restore fails, the message points at the cause:
 
