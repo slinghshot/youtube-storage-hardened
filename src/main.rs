@@ -5,7 +5,7 @@ mod encryption;
 mod process;
 mod zip_utils;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::{
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -14,7 +14,11 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Back up a file or folder as encrypted black-and-white video frames, and restore it.
+///
+/// Run with no command to open the desktop interface.
 #[derive(Parser)]
+#[command(version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -111,14 +115,22 @@ fn v2_candidates(secret: &str) -> [Zeroizing<String>; 3] {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let piped = cli.passphrase_stdin;
-    match cli.command.unwrap_or(Commands::Gui) {
+    let command = match cli.command {
+        Some(command) => command,
+        // Without a desktop session the GUI can't open, so show the commands instead.
+        None if !display_available() => {
+            Cli::command().print_help()?;
+            return Ok(());
+        }
+        None => Commands::Gui,
+    };
+    match command {
         Commands::Gui => {
-            let python = if cfg!(windows) { "pythonw" } else { "python3" };
-            let status = std::process::Command::new(python)
+            let status = python_command()?
                 .args(["-I", "-c", include_str!("gui.py")])
                 .arg(std::env::current_exe()?)
                 .status()
-                .map_err(|e| format!("Could not launch {python}. Install Python 3 with Tk: {e}"))?;
+                .map_err(|e| format!("Could not launch Python. Install Python 3 with Tk: {e}"))?;
             if !status.success() {
                 return Err(
                     "GUI failed to start. Check Python 3, Tk and the desktop display.".into(),
@@ -212,6 +224,43 @@ fn run() -> Result<()> {
             )
         }
     }
+}
+
+fn display_available() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// The Python interpreter for the GUI.
+#[cfg(not(windows))]
+fn python_command() -> Result<std::process::Command> {
+    Ok(std::process::Command::new("python3"))
+}
+
+/// The Python interpreter for the GUI. Windows would also search the executable's own
+/// folder (often Downloads), so PATH is searched here without it. The python.org
+/// installer doesn't add python to PATH by default, but its `pyw` launcher is.
+#[cfg(windows)]
+fn python_command() -> Result<std::process::Command> {
+    let own = std::env::current_exe()?
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for (program, args) in [("pythonw.exe", &[][..]), ("pyw.exe", &["-3"][..])] {
+        let found = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .filter(|dir| own.is_none() || dir.canonicalize().ok() != own)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file());
+        if let Some(found) = found {
+            let mut command = std::process::Command::new(found);
+            command.args(args);
+            return Ok(command);
+        }
+    }
+    Err("Could not find Python. Install Python 3 with Tk from python.org.".into())
 }
 
 /// Fail before any slow work if `path` exists (even as a dangling link) or its folder doesn't.
