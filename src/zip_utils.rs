@@ -1,5 +1,4 @@
 use crate::{
-    constants::*,
     process::{Busy, CancelReader, CANCELLED},
     Result,
 };
@@ -55,17 +54,103 @@ fn portable_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub fn create_zip(input: &Path) -> Result<File> {
-    let meta = input.symlink_metadata()?;
+/// The source tree, resolved once.
+struct Source {
+    meta: fs::Metadata,
+    absolute: PathBuf,
+    parent: PathBuf,
+}
+
+fn open_source(input: &Path) -> Result<Source> {
+    let meta = input
+        .symlink_metadata()
+        .map_err(|error| format!("Cannot open {input:?}: {error}"))?;
     if !(meta.is_dir() || meta.is_file()) {
-        return Err("Expected a regular file or directory".into());
+        return Err(format!("{input:?} must be a regular file or a folder").into());
     }
     let absolute = input.canonicalize()?;
     let parent = absolute
         .parent()
-        .ok_or("Select a file or folder below the filesystem root")?;
+        .ok_or("Select a file or folder below the filesystem root")?
+        .to_path_buf();
+    Ok(Source {
+        meta,
+        absolute,
+        parent,
+    })
+}
+
+/// The archive name for a walked entry, after the portability and file-type checks.
+fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
+    let path = entry.path();
+    let name = path
+        .strip_prefix(parent)?
+        .to_str()
+        .ok_or_else(|| format!("Cannot back up {path:?}: the name is not valid UTF-8"))?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    portable_name(&name).map_err(|reason| {
+        format!(
+            "Cannot back up {path:?}: {reason}. Backups must restore on Windows, macOS \
+             and Linux, so rename it or move it out of the folder."
+        )
+    })?;
+    let kind = entry.file_type();
+    if !kind.is_dir() && !kind.is_file() {
+        return Err(format!(
+            "Cannot back up {path:?}: links and special files are not supported. \
+             Remove it or move it out of the folder."
+        )
+        .into());
+    }
+    Ok(name)
+}
+
+fn too_many(input: &Path, max_entries: usize) -> Box<dyn std::error::Error> {
+    format!(
+        "{input:?} has more than {max_entries} files and folders. Split it into several \
+         backups."
+    )
+    .into()
+}
+
+/// What the pre-scan found.
+#[derive(Debug)]
+pub struct Scan {
+    pub entries: usize,
+    /// Total size of the regular files.
+    pub bytes: u64,
+}
+
+/// Walk the source without reading any file: count entries, add up sizes and check every
+/// name and file type, so problems are reported before the passphrase prompt.
+pub fn scan(input: &Path, max_entries: usize) -> Result<Scan> {
+    let source = open_source(input)?;
+    let mut scan = Scan {
+        entries: 0,
+        bytes: 0,
+    };
+    for item in WalkDir::new(&source.absolute).follow_root_links(false) {
+        let entry = item?;
+        scan.entries += 1;
+        if scan.entries > max_entries {
+            return Err(too_many(input, max_entries));
+        }
+        entry_name(&entry, &source.parent)?;
+        if entry.file_type().is_file() {
+            scan.bytes += entry.metadata()?.len();
+        }
+    }
+    Ok(scan)
+}
+
+pub fn create_zip(input: &Path, max_entries: usize) -> Result<File> {
+    let Source {
+        meta,
+        absolute,
+        parent,
+    } = open_source(input)?;
     let root = Dir::open_ambient_dir(
-        if meta.is_dir() { &absolute } else { parent },
+        if meta.is_dir() { &absolute } else { &parent },
         ambient_authority(),
     )?;
     let mut writer = ZipWriter::new(tempfile::tempfile()?);
@@ -77,37 +162,20 @@ pub fn create_zip(input: &Path) -> Result<File> {
         .into_iter()
         .enumerate()
     {
-        if i >= MAX_ENTRIES {
-            return Err("Too many archive entries".into());
+        if i >= max_entries {
+            return Err(too_many(input, max_entries));
         }
         let entry = item?;
+        let name = entry_name(&entry, &parent)?;
         let path = entry.path();
-        let relative = path.strip_prefix(parent)?;
-        let name = relative
-            .to_str()
-            .ok_or_else(|| format!("Cannot back up {path:?}: the name is not valid UTF-8"))?
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        portable_name(&name).map_err(|reason| {
-            format!(
-                "Cannot back up {path:?}: {reason}. Backups must restore on Windows, macOS \
-                 and Linux, so rename it or move it out of the folder."
-            )
-        })?;
         if entry.file_type().is_dir() {
             writer.add_directory(name, options)?;
             continue;
         }
-        if !entry.file_type().is_file() {
-            return Err(format!(
-                "Cannot back up {path:?}: links and special files are not supported. \
-                 Remove it or move it out of the folder."
-            )
-            .into());
-        }
         let scoped = if meta.is_dir() {
             path.strip_prefix(&absolute)?
         } else {
-            relative
+            path.strip_prefix(&parent)?
         };
         let file = root
             .open(scoped)
@@ -130,16 +198,24 @@ pub fn restore(
     password: Option<&str>,
     max_bytes: u64,
     legacy: bool,
+    max_entries: usize,
 ) -> Result<()> {
     // Read the count before ZipArchive builds its in-memory directory index.
-    if zip::unstable::read::ZipIterable::try_new(&mut data, Default::default())?.len() > MAX_ENTRIES
-    {
-        return Err("Too many archive entries".into());
+    let count = zip::unstable::read::ZipIterable::try_new(&mut data, Default::default())?.len();
+    let too_many = |count: usize| -> Box<dyn std::error::Error> {
+        format!(
+            "The backup has {count} files and folders, more than the limit of {max_entries}. \
+             Use --max-entries to allow more."
+        )
+        .into()
+    };
+    if count > max_entries {
+        return Err(too_many(count));
     }
     data.rewind()?;
     let archive = ZipArchive::new(data)?;
-    if archive.len() > MAX_ENTRIES {
-        return Err("Too many archive entries".into());
+    if archive.len() > max_entries {
+        return Err(too_many(archive.len()));
     }
     #[cfg(unix)]
     let builder = {
@@ -315,20 +391,28 @@ fn extract_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::MAX_ENTRIES;
     #[test]
     fn restores_in_a_new_directory_only() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("source");
         fs::create_dir(&source)?;
         fs::write(source.join("notes"), b"test")?;
-        let archive = create_zip(&source)?;
+        let archive = create_zip(&source, MAX_ENTRIES)?;
         let limited = temp.path().join("limited");
-        assert!(restore(archive.try_clone()?, &limited, None, 3, false).is_err());
+        assert!(restore(archive.try_clone()?, &limited, None, 3, false, MAX_ENTRIES).is_err());
         assert!(!limited.exists());
         let out = temp.path().join("restore");
-        restore(archive.try_clone()?, &out, None, u64::MAX, false)?;
+        restore(
+            archive.try_clone()?,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            MAX_ENTRIES,
+        )?;
         assert_eq!(fs::read(out.join("source/notes"))?, b"test");
-        assert!(restore(archive, &out, None, u64::MAX, false).is_err());
+        assert!(restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES).is_err());
         Ok(())
     }
 
@@ -338,7 +422,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         fs::write(temp.path().join("real"), b"test")?;
         std::os::unix::fs::symlink("real", temp.path().join("alias"))?;
-        assert!(create_zip(temp.path()).is_err());
+        assert!(create_zip(temp.path(), MAX_ENTRIES).is_err());
         Ok(())
     }
 
@@ -365,7 +449,7 @@ mod tests {
             "clash",
             "clash/inner.txt",
         ];
-        restore(archive(&names)?, &out, None, u64::MAX, true)?;
+        restore(archive(&names)?, &out, None, u64::MAX, true, MAX_ENTRIES)?;
         for (path, content) in [
             ("docs/file1.txt", "docs\\file1.txt"),
             ("notes.txt", "./notes.txt"),
@@ -387,9 +471,16 @@ mod tests {
     fn legacy_rules_do_not_apply_to_new_backups() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let out = temp.path().join("out");
-        let error = restore(archive(&["docs\\file1.txt"])?, &out, None, u64::MAX, false)
-            .unwrap_err()
-            .to_string();
+        let error = restore(
+            archive(&["docs\\file1.txt"])?,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            MAX_ENTRIES,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("Unsafe path"), "{error}");
         assert!(!out.exists());
         Ok(())
@@ -406,9 +497,56 @@ mod tests {
             None,
             u64::MAX,
             true,
+            MAX_ENTRIES,
         )?;
         assert!(out.join("kernel/aux.c").is_file());
         assert!(out.join("notes: draft.txt").is_file());
+        Ok(())
+    }
+
+    fn numbered(count: usize) -> Result<std::io::Cursor<Vec<u8>>> {
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..count {
+            writer.start_file(format!("f{i}"), SimpleFileOptions::default())?;
+        }
+        Ok(writer.finish()?)
+    }
+
+    #[test]
+    #[ignore = "creates 131,071 files; run with --release -- --ignored"]
+    fn restores_across_the_zip64_entry_count_boundary() -> Result<()> {
+        // Above 65,535 entries the count is only in the ZIP64 end record.
+        for count in [65_535, 65_536] {
+            let temp = tempfile::tempdir()?;
+            let out = temp.path().join("out");
+            restore(numbered(count)?, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+            assert_eq!(fs::read_dir(&out)?.count(), count);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_enforces_the_entry_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("out");
+        let error = restore(numbered(11)?, &out, None, u64::MAX, false, 10).unwrap_err();
+        assert!(error.to_string().contains("--max-entries"), "{error}");
+        assert!(!out.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_counts_and_checks_before_any_work() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("sub"))?;
+        fs::write(source.join("a"), b"12345")?;
+        fs::write(source.join("sub/b"), b"678")?;
+        let found = scan(&source, MAX_ENTRIES)?;
+        assert_eq!((found.entries, found.bytes), (4, 8));
+        let error = scan(&source, 3).unwrap_err().to_string();
+        assert!(error.contains("more than 3 files and folders"), "{error}");
+        assert!(create_zip(&source, 3).is_err());
         Ok(())
     }
 
@@ -418,7 +556,7 @@ mod tests {
         let source = temp.path().join("source");
         fs::create_dir_all(source.join("deep"))?;
         fs::write(source.join("deep").join("aux.c"), b"x")?;
-        let error = create_zip(&source).unwrap_err().to_string();
+        let error = create_zip(&source, MAX_ENTRIES).unwrap_err().to_string();
         assert!(
             error.contains("aux.c") && error.contains("reserved device name"),
             "{error}"

@@ -53,6 +53,9 @@ enum Commands {
         /// Maximum bytes to extract (legacy default: 256 MiB)
         #[arg(long)]
         max_restore_bytes: Option<u64>,
+        /// Maximum files and folders to restore (default 250,000; 4,096 with --legacy)
+        #[arg(long)]
+        max_entries: Option<usize>,
         /// Maximum seconds FFmpeg may run
         #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u32).range(1..))]
         decode_timeout_secs: u32,
@@ -149,11 +152,12 @@ fn run() -> Result<()> {
             if let Some(audio) = &audio {
                 compress::probe_soundtrack(audio)?;
             }
+            zip_utils::scan(&file, constants::MAX_ENTRIES)?;
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
             }
-            let zip = zip_utils::create_zip(&file)?;
+            let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES)?;
             let size = zip.metadata()?.len();
             compress::encode(
                 &output,
@@ -169,6 +173,7 @@ fn run() -> Result<()> {
             legacy,
             password: old_password,
             max_restore_bytes,
+            max_entries,
             decode_timeout_secs,
         } => {
             check_new_path(&output, "restore folder")?;
@@ -221,6 +226,11 @@ fn run() -> Result<()> {
                 secret.as_ref().map(|p| p.as_str()),
                 limit,
                 !authenticated,
+                max_entries.unwrap_or(if authenticated {
+                    constants::MAX_ENTRIES
+                } else {
+                    constants::LEGACY_MAX_ENTRIES
+                }),
             )
         }
     }
