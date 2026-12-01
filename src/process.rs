@@ -5,7 +5,7 @@ use std::{
     io,
     process::{Child, ExitStatus},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
         Arc,
     },
@@ -15,6 +15,52 @@ use std::{
 
 /// Set by the Ctrl-C/termination handler. Supervised children are killed when it is set.
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// Number of running sections that stop cleanly on cancellation.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks a section that notices `CANCELLED` and cleans up (kills FFmpeg, removes
+/// partial output). Outside such sections a cancel request exits immediately.
+pub struct Busy(());
+
+impl Busy {
+    pub fn new() -> Self {
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// On Ctrl-C or a termination request, let the running section clean up and exit.
+/// A second request, or one while nothing can clean up, exits at once.
+pub fn install_cancel_handler() {
+    let _ = ctrlc::set_handler(|| {
+        if CANCELLED.swap(true, Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst) == 0 {
+            std::process::exit(130);
+        }
+        // The main thread may be blocked in a passphrase prompt; don't wait forever.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(130);
+        });
+    });
+}
+
+/// A reader that fails once cancellation has been requested.
+pub struct CancelReader<R>(pub R);
+
+impl<R: io::Read> io::Read for CancelReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if CANCELLED.load(Ordering::Relaxed) {
+            return Err(io::Error::other("Cancelled"));
+        }
+        self.0.read(buffer)
+    }
+}
 
 const POLL: Duration = Duration::from_millis(100);
 
@@ -56,8 +102,11 @@ impl Watchdog {
         let (events, receiver) = mpsc::channel();
         let progress = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&progress);
-        let thread =
-            std::thread::spawn(move || supervise(child, limits, cancelled, &counter, receiver));
+        let busy = Busy::new();
+        let thread = std::thread::spawn(move || {
+            let _busy = busy;
+            supervise(child, limits, cancelled, &counter, receiver)
+        });
         Self {
             events: Some(events),
             progress,

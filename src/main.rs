@@ -267,9 +267,11 @@ fn classify(magic: &[u8; 8], legacy: bool) -> Result<Format> {
 }
 
 fn main() {
+    process::install_cancel_handler();
     if let Err(error) = run() {
         eprintln!("Error: {error}");
-        std::process::exit(1);
+        let cancelled = process::CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
+        std::process::exit(if cancelled { 130 } else { 1 });
     }
 }
 

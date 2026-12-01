@@ -1,9 +1,14 @@
-use crate::{constants::*, Result};
+use crate::{
+    constants::*,
+    process::{Busy, CancelReader, CANCELLED},
+    Result,
+};
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 use walkdir::WalkDir;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
@@ -221,8 +226,12 @@ fn extract_entries(
     mut remaining: u64,
     legacy: bool,
 ) -> Result<()> {
+    let _busy = Busy::new();
     let mut skipped = Vec::new();
     for i in 0..archive.len() {
+        if CANCELLED.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         let mut entry = match password {
             Some(s) => archive.by_index_decrypt(i, s.as_bytes())?,
             None => archive.by_index(i)?,
@@ -275,7 +284,7 @@ fn extract_entries(
             .open(&path)
             .map_err(|error| format!("Cannot create {path:?}: {error}"))?;
         let copied = io::copy(
-            &mut entry.by_ref().take(remaining.saturating_add(1)),
+            &mut CancelReader(entry.by_ref().take(remaining.saturating_add(1))),
             &mut target,
         )?;
         if copied != entry.size() {
