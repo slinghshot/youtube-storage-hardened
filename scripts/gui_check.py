@@ -73,9 +73,7 @@ def main():
             handle.write("hello\n")
         job = gui.Job(BINARY, ["compress", "--file", "note.txt", "--output", "note.mp4",
                                "--passphrase-stdin"], "pw")
-        control = job.control
         check(job.wait() == "" and os.path.exists("note.mp4"), "compress succeeds")
-        check(not os.path.exists(control), "the job's control folder is removed")
         error = gui.Job(BINARY, ["decompress", "--file", "note.mp4", "--output", "bad",
                                  "--passphrase-stdin"], "wrong").wait()
         check("incorrect passphrase" in error and not os.path.exists("bad"), "a wrong passphrase is reported")

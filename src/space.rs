@@ -4,33 +4,9 @@ use crate::Result;
 use std::{io, path::Path};
 
 /// Bytes available to this user on the filesystem that holds `path`.
-#[cfg(unix)]
 pub fn available(path: &Path) -> io::Result<u64> {
     let stats = rustix::fs::statvfs(path)?;
     Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
-}
-
-/// Bytes available to this user on the volume that holds `path`.
-#[cfg(windows)]
-pub fn available(path: &Path) -> io::Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: `wide` is NUL-terminated and outlives the call; the null pointers are optional
-    // out-parameters.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(free)
 }
 
 /// Fail early if the filesystem holding `path` has less than `needed` bytes free.

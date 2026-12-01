@@ -12,7 +12,7 @@ cargo build --release --locked
 
 ## Desktop interface
 
-Open the built executable with no arguments to launch the desktop interface. The GUI requires Python 3 with Tk and FFmpeg on PATH. On macOS and Linux it runs `python3`. On Windows it runs `pythonw`, or the `pyw` launcher that the python.org installer provides. Without a desktop session, running the binary with no arguments prints help. CLI commands require only the binary and FFmpeg at runtime.
+Open the built executable with no arguments to launch the desktop interface. The GUI requires Python 3 with Tk and FFmpeg on PATH. It runs `python3`. Without a desktop session, running the binary with no arguments prints help. CLI commands require only the binary and FFmpeg at runtime.
 
 In **Create backup**, choose a file or folder, the output MP4, and optionally a local soundtrack. Enter and confirm your passphrase, then select **Create backup**. In **Restore backup**, choose the video and the parent directory for the new restore folder. You can edit the suggested folder name before selecting **Restore files**. Both tabs accept an optional temporary folder (see [Disk space and temporary files](#disk-space-and-temporary-files)). **Cancel** stops a running job and removes its partial output. The GUI supports passphrase-encrypted backups. Use the CLI for legacy ZIP recovery or custom restore limits.
 
@@ -33,7 +33,7 @@ The soundtrack is audible to anyone who can play the video, without the backup p
 
 Compression prompts for a passphrase twice on the terminal. It encrypts the complete ZIP, including entry names, using Argon2id with a fresh random salt and chunked AES-256-GCM. The authentication tags bind each chunk to its position and the complete payload length. Keep the passphrase in a password manager. Restore verifies authentication before creating output files. The MP4 basename, video length, and the exact size of the encrypted archive remain visible. Compression refuses to overwrite an existing video, and both commands check their output paths before asking for the passphrase. Press Ctrl-C to cancel. The partial video or restore folder is removed.
 
-Choose a trusted output parent directory and a new destination name. On Unix, the restore root is owner-only and files are created with mode 0600. Windows permissions inherit from the parent directory. Backups support regular files and directories whose names are valid on Windows, macOS and Linux. Links and special files are unsupported. The error names the file to rename or move. Avoid modifying the source tree during compression.
+Choose a trusted output parent directory and a new destination name. The restore root is owner-only and files are created with mode 0600. Backups support regular files and folders with any name Linux allows, as long as it is valid UTF-8 and has no backslash (ZIP tools read a backslash as a folder separator). Links and special files are unsupported. The error names the file to rename or move. Avoid modifying the source tree during compression.
 
 New backups use ZIP64 and have no fixed archive, expanded-data, or video file size cap. They hold up to 250,000 files and folders. Restores accept the same by default, or 4,096 for `--legacy`; `--max-entries` raises either limit. Archive processing uses fixed-size buffers. Encrypted chunks go directly to the video encoder.
 
@@ -45,7 +45,7 @@ Existing `YTSTORE1` encrypted videos remain readable and retain their original 6
 
 Both commands keep the complete ZIP in a temporary file. Compression needs space for it and for the output MP4. Restore needs space for it and for the extracted files. Both commands check free space before asking for the passphrase, and restore checks the destination again before extracting.
 
-The temporary ZIP contains plaintext. By default it goes to the system temporary folder (`TMPDIR` on macOS and Linux, `TEMP` on Windows). On many Linux systems that folder is in RAM and limited to about half of it. Use `--temp-dir` to choose another folder, for example on a larger disk, or on an encrypted volume when the files require encryption at rest. The temporary folder can't be inside the folder being backed up.
+The temporary ZIP contains plaintext. By default it goes to the system temporary folder (`TMPDIR`, usually `/tmp`). On many Linux systems that folder is in RAM and limited to about half of it. Use `--temp-dir` to choose another folder, for example on a larger disk, or on an encrypted volume when the files require encryption at rest. The temporary folder can't be inside the folder being backed up.
 
 ## Will a backup survive the upload?
 

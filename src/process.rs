@@ -50,21 +50,9 @@ fn request_cancel() {
     });
 }
 
-/// Cancel on Ctrl-C or a termination signal.
+/// Cancel on Ctrl-C or a termination signal (the desktop interface's Cancel sends SIGTERM).
 pub fn install_cancel_handler() {
     let _ = ctrlc::set_handler(request_cancel);
-}
-
-/// Cancel when `path` appears. The desktop interface uses this: on Windows a windowless
-/// GUI can't send console control events to the command it started.
-pub fn watch_cancel_file(path: std::path::PathBuf) {
-    std::thread::spawn(move || loop {
-        if path.exists() {
-            request_cancel();
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    });
 }
 
 /// A reader that fails once cancellation has been requested.

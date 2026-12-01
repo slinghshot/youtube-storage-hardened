@@ -75,17 +75,4 @@ sleep 1
 if ls -a | grep -q '^\.tmp'; then fail "cancel left a temporary file"; fi
 if pgrep -x ffmpeg >/dev/null; then fail "FFmpeg still running after cancel"; fi
 
-echo "Cancel file (used by the desktop interface)"
-printf x | "$bin" --passphrase-stdin --cancel-file "$work/cancel" compress --file big.bin \
-    --output big3.mp4 2>err.txt &
-pid=$!
-sleep 3
-touch "$work/cancel"
-status=0
-wait "$pid" || status=$?
-[ "$status" = 130 ] || fail "cancel-file exit status $status: $(cat err.txt)"
-sleep 1
-[ ! -e big3.mp4 ] || fail "cancel file left big3.mp4"
-if pgrep -x ffmpeg >/dev/null; then fail "FFmpeg still running after cancel file"; fi
-
 echo "e2e: all checks passed"
