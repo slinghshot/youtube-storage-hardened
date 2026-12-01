@@ -66,6 +66,9 @@ jobs:
       - name: End-to-end checks
         run: scripts/e2e.sh target/x86_64-unknown-linux-musl/release/youtube-storage
 
+      - name: Desktop interface process handling
+        run: python3 -I scripts/gui_check.py target/x86_64-unknown-linux-musl/release/youtube-storage
+
       - name: Runs on older distributions
         run: |
           for image in debian:11 debian:12; do

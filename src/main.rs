@@ -3,6 +3,7 @@ mod constants;
 mod decompress;
 mod encryption;
 mod process;
+mod space;
 mod zip_utils;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -24,6 +25,9 @@ struct Cli {
     command: Option<Commands>,
     #[arg(long, global = true, hide = true)]
     passphrase_stdin: bool,
+    /// Cancel when this file appears (used by the desktop interface)
+    #[arg(long, global = true, hide = true)]
+    cancel_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -40,6 +44,9 @@ enum Commands {
         /// Destination MP4 file
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Folder for the temporary plaintext archive (default: the system temporary folder)
+        #[arg(long)]
+        temp_dir: Option<PathBuf>,
         /// Frames per second (at most 60, since platforms drop frames above that)
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
         fps: u32,
@@ -50,12 +57,19 @@ enum Commands {
         file: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Folder for the temporary plaintext archive (default: the system temporary folder)
+        #[arg(long)]
+        temp_dir: Option<PathBuf>,
         /// Maximum bytes to extract (legacy default: 256 MiB)
         #[arg(long)]
         max_restore_bytes: Option<u64>,
-        /// Maximum seconds FFmpeg may run
-        #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u32).range(1..))]
-        decode_timeout_secs: u32,
+        /// Maximum files and folders to restore (default 250,000; 4,096 with --legacy)
+        #[arg(long)]
+        max_entries: Option<usize>,
+        /// Maximum seconds decoding may take (default: no limit once the passphrase is
+        /// verified, as long as frames keep arriving)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        decode_timeout_secs: Option<u32>,
         /// Accept an old unauthenticated ZIP backup
         #[arg(long)]
         legacy: bool,
@@ -90,6 +104,14 @@ fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
     Ok(value)
 }
 
+/// Ask for a passphrase with the decoder's clocks stopped.
+fn prompt(control: &decompress::Control, text: &str, piped: bool) -> Result<Zeroizing<String>> {
+    control.pause();
+    let secret = password(text, piped);
+    control.resume();
+    secret
+}
+
 /// `echo` adds a newline that the terminal prompt and the GUI never send. Remove one.
 fn trim_line_ending(value: &mut String) {
     let trimmed = value
@@ -115,6 +137,9 @@ fn v2_candidates(secret: &str) -> [Zeroizing<String>; 3] {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let piped = cli.passphrase_stdin;
+    if let Some(path) = cli.cancel_file {
+        process::watch_cancel_file(path);
+    }
     let command = match cli.command {
         Some(command) => command,
         // Without a desktop session the GUI can't open, so show the commands instead.
@@ -143,17 +168,25 @@ fn run() -> Result<()> {
             fps,
             audio,
             output,
+            temp_dir,
         } => {
             let output = compress::output_path(&file, output.as_deref())?;
             check_new_path(&output, "output video")?;
+            let temp_dir = temp_folder(temp_dir)?;
             if let Some(audio) = &audio {
                 compress::probe_soundtrack(audio)?;
             }
+            let scan = zip_utils::scan(&file, constants::MAX_ENTRIES)?;
+            check_temp_outside(&temp_dir, &file)?;
+            // Deflate barely grows incompressible data; allow 1% plus per-entry headers.
+            let archive = scan.bytes + scan.bytes / 100 + scan.entries as u64 * 512 + (1 << 20);
+            space::require(&temp_dir, archive, "the temporary archive")?;
+            space::require(parent_of(&output), scan.bytes, "the video")?;
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
             }
-            let zip = zip_utils::create_zip(&file)?;
+            let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir)?;
             let size = zip.metadata()?.len();
             compress::encode(
                 &output,
@@ -169,43 +202,58 @@ fn run() -> Result<()> {
             legacy,
             password: old_password,
             max_restore_bytes,
+            max_entries,
             decode_timeout_secs,
+            temp_dir,
         } => {
             check_new_path(&output, "restore folder")?;
-            let mut zip = tempfile::tempfile()?;
-            let authenticated = decompress::decode(&file, decode_timeout_secs, |size, input| {
-                let mut magic = [0; 8];
-                input.read_exact(&mut magic)?;
-                match classify(&magic, legacy)? {
-                    Format::V2 => {
-                        let secret = password("Backup passphrase: ", piped)?;
-                        let candidates = v2_candidates(&secret);
-                        let candidates = candidates.each_ref().map(|c| c.as_str());
-                        encryption::decrypt(input, size, &candidates, &mut zip)?;
-                        Ok(true)
-                    }
-                    Format::V1 => {
-                        if size > constants::LEGACY_MAX_PAYLOAD as u64 {
-                            return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+            let temp_dir = temp_folder(temp_dir)?;
+            let mut zip = tempfile::tempfile_in(&temp_dir)?;
+            let authenticated =
+                decompress::decode(&file, decode_timeout_secs, |size, input, control| {
+                    let mut magic = [0; 8];
+                    input.read_exact(&mut magic)?;
+                    let format = classify(&magic, legacy)?;
+                    space::require(&temp_dir, size, "the temporary archive")?;
+                    match format {
+                        Format::V2 => {
+                            let secret = prompt(control, "Backup passphrase: ", piped)?;
+                            let candidates = v2_candidates(&secret);
+                            let candidates = candidates.each_ref().map(|c| c.as_str());
+                            let authenticated = || control.authenticated();
+                            encryption::decrypt_with(
+                                input,
+                                size,
+                                &candidates,
+                                authenticated,
+                                &mut zip,
+                            )?;
+                            Ok(true)
                         }
-                        let secret = password("Backup passphrase: ", piped)?;
-                        let mut data = Vec::new();
-                        input.read_to_end(&mut data)?;
-                        zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
-                        Ok(true)
-                    }
-                    Format::Legacy => {
-                        let limit =
-                            max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64);
-                        if size > limit {
-                            return Err("Legacy ZIP exceeds the restore byte limit".into());
+                        Format::V1 => {
+                            if size > constants::LEGACY_MAX_PAYLOAD as u64 {
+                                return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+                            }
+                            control.allow_for(size);
+                            let secret = prompt(control, "Backup passphrase: ", piped)?;
+                            let mut data = Vec::new();
+                            input.read_to_end(&mut data)?;
+                            zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
+                            Ok(true)
                         }
-                        zip.write_all(&magic)?;
-                        io::copy(input, &mut zip)?;
-                        Ok(false)
+                        Format::Legacy => {
+                            let limit =
+                                max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64);
+                            if size > limit {
+                                return Err("Legacy ZIP exceeds the restore byte limit".into());
+                            }
+                            control.allow_for(size);
+                            zip.write_all(&magic)?;
+                            io::copy(input, &mut zip)?;
+                            Ok(false)
+                        }
                     }
-                }
-            })?;
+                })?;
             zip.seek(SeekFrom::Start(0))?;
             let secret = (!authenticated && old_password)
                 .then(|| password("Legacy ZIP password: ", piped))
@@ -221,6 +269,11 @@ fn run() -> Result<()> {
                 secret.as_ref().map(|p| p.as_str()),
                 limit,
                 !authenticated,
+                max_entries.unwrap_or(if authenticated {
+                    constants::MAX_ENTRIES
+                } else {
+                    constants::LEGACY_MAX_ENTRIES
+                }),
             )
         }
     }
@@ -261,6 +314,35 @@ fn python_command() -> Result<std::process::Command> {
         }
     }
     Err("Could not find Python. Install Python 3 with Tk from python.org.".into())
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// The folder for the plaintext temporary archive: `--temp-dir`, else the system default
+/// (which honours TMPDIR on Unix and TEMP on Windows).
+fn temp_folder(choice: Option<PathBuf>) -> Result<PathBuf> {
+    let folder = choice.unwrap_or_else(std::env::temp_dir);
+    if !folder.is_dir() {
+        return Err(format!("The temporary folder {folder:?} does not exist").into());
+    }
+    Ok(folder)
+}
+
+/// Some platforms keep open temporary files visible, so the archive could contain itself.
+fn check_temp_outside(temp_dir: &Path, source: &Path) -> Result<()> {
+    let (temp, source) = (temp_dir.canonicalize()?, source.canonicalize()?);
+    if source.is_dir() && temp.starts_with(&source) {
+        return Err(format!(
+            "The temporary folder {temp:?} is inside the folder being backed up. Use \
+             --temp-dir to choose another one."
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Fail before any slow work if `path` exists (even as a dangling link) or its folder doesn't.
@@ -364,6 +446,18 @@ mod tests {
             trim_line_ending(&mut value);
             assert_eq!(value, expected);
         }
+    }
+
+    #[test]
+    fn temporary_folder_must_be_outside_the_source() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(source.join("tmp"))?;
+        assert!(check_temp_outside(&source.join("tmp"), &source).is_err());
+        assert!(check_temp_outside(&source, &source).is_err());
+        check_temp_outside(temp.path(), &source)?;
+        assert!(temp_folder(Some(temp.path().join("missing"))).is_err());
+        Ok(())
     }
 
     #[test]

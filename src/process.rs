@@ -35,18 +35,35 @@ impl Drop for Busy {
     }
 }
 
-/// On Ctrl-C or a termination request, let the running section clean up and exit.
-/// A second request, or one while nothing can clean up, exits at once.
+/// Let the running section clean up and exit. A second request, or one while nothing can
+/// clean up, exits at once.
+fn request_cancel() {
+    if CANCELLED.swap(true, Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst) == 0 {
+        eprintln!("Cancelled");
+        std::process::exit(130);
+    }
+    // The main thread may be blocked in a passphrase prompt; don't wait forever.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        eprintln!("Cancelled");
+        std::process::exit(130);
+    });
+}
+
+/// Cancel on Ctrl-C or a termination signal.
 pub fn install_cancel_handler() {
-    let _ = ctrlc::set_handler(|| {
-        if CANCELLED.swap(true, Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst) == 0 {
-            std::process::exit(130);
+    let _ = ctrlc::set_handler(request_cancel);
+}
+
+/// Cancel when `path` appears. The desktop interface uses this: on Windows a windowless
+/// GUI can't send console control events to the command it started.
+pub fn watch_cancel_file(path: std::path::PathBuf) {
+    std::thread::spawn(move || loop {
+        if path.exists() {
+            request_cancel();
+            return;
         }
-        // The main thread may be blocked in a passphrase prompt; don't wait forever.
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(5));
-            std::process::exit(130);
-        });
+        std::thread::sleep(Duration::from_millis(200));
     });
 }
 
@@ -87,6 +104,9 @@ pub enum Outcome {
 }
 
 enum Event {
+    Pause,
+    Resume,
+    Total(Option<Duration>),
     /// Wait up to the grace period for the child to exit, then kill it.
     Finish(Duration),
 }
@@ -123,6 +143,20 @@ impl Watchdog {
         if let Some(events) = &self.events {
             let _ = events.send(event);
         }
+    }
+
+    /// Stop both clocks, e.g. while the user types a passphrase.
+    pub fn pause(&self) {
+        self.send(Event::Pause);
+    }
+
+    pub fn resume(&self) {
+        self.send(Event::Resume);
+    }
+
+    /// Replace the total deadline, measured in running (unpaused) time since the start.
+    pub fn set_total(&self, total: Option<Duration>) {
+        self.send(Event::Total(total));
     }
 
     /// Give the child up to `grace` to exit on its own, then kill it.
@@ -173,10 +207,25 @@ fn supervise(
     progress: &AtomicU64,
     events: mpsc::Receiver<Event>,
 ) -> io::Result<Outcome> {
-    let start = Instant::now();
-    let (mut seen, mut last_progress) = (0, start);
+    let mut total = limits.total;
+    // Running time, and running time since the last progress report; pauses don't count.
+    let (mut active, mut idle) = (Duration::ZERO, Duration::ZERO);
+    let (mut paused, mut seen, mut last) = (false, 0, Instant::now());
     loop {
-        match events.recv_timeout(POLL) {
+        let event = events.recv_timeout(POLL);
+        let now = Instant::now();
+        if !paused {
+            active += now - last;
+            idle += now - last;
+        }
+        last = now;
+        match event {
+            Ok(Event::Pause) => paused = true,
+            Ok(Event::Resume) => {
+                paused = false;
+                idle = Duration::ZERO;
+            }
+            Ok(Event::Total(limit)) => total = limit,
             Ok(Event::Finish(grace)) => {
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
@@ -198,16 +247,17 @@ fn supervise(
         if cancelled.load(Ordering::Relaxed) {
             return stop(&mut child, Outcome::Cancelled);
         }
-        if limits.total.is_some_and(|limit| start.elapsed() >= limit) {
-            return stop(&mut child, Outcome::TimedOut);
-        }
         let count = progress.load(Ordering::Relaxed);
         if count != seen {
-            (seen, last_progress) = (count, Instant::now());
-        } else if limits
-            .stall
-            .is_some_and(|limit| last_progress.elapsed() >= limit)
-        {
+            (seen, idle) = (count, Duration::ZERO);
+        }
+        if paused {
+            continue;
+        }
+        if total.is_some_and(|limit| active >= limit) {
+            return stop(&mut child, Outcome::TimedOut);
+        }
+        if limits.stall.is_some_and(|limit| idle >= limit) {
             return stop(&mut child, Outcome::Stalled);
         }
     }
@@ -249,6 +299,31 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(2500));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::Stalled));
+    }
+
+    #[test]
+    fn paused_time_does_not_count() {
+        let limits = Limits {
+            total: Some(Duration::from_millis(600)),
+            stall: Some(Duration::from_millis(600)),
+        };
+        let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
+        watchdog.pause();
+        std::thread::sleep(Duration::from_millis(1500));
+        watchdog.resume();
+        assert!(matches!(watchdog.abort().unwrap(), Outcome::Killed));
+    }
+
+    #[test]
+    fn deadline_can_be_lifted() {
+        let limits = Limits {
+            total: Some(Duration::from_millis(600)),
+            stall: None,
+        };
+        let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
+        watchdog.set_total(None);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(matches!(watchdog.abort().unwrap(), Outcome::Killed));
     }
 
     #[test]

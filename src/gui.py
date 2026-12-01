@@ -1,12 +1,79 @@
 """Desktop frontend embedded in the youtube-storage executable."""
 import os
 import queue
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+
+# Seconds to wait for a cancelled command to clean up before killing it outright.
+CANCEL_GRACE = 15
+
+
+def suggest_output(source, create):
+    """Default output for a chosen source: a new video, or a new restore folder."""
+    path = Path(source)
+    if create:
+        name = path.stem + ("-backup.mp4" if path.suffix.lower() == ".mp4" else ".mp4")
+    else:
+        name = path.stem + "-restored"
+    return str(path.with_name(name))
+
+
+class Job:
+    """One CLI command. Cancelling asks it to clean up (via a cancel file, which works even
+    where a windowless GUI can't send console signals), then kills it if it doesn't stop."""
+
+    def __init__(self, executable, args, secret):
+        self.control = tempfile.mkdtemp(prefix="youtube-storage-")
+        self.cancel_file = os.path.join(self.control, "cancel")
+        self.cancelled = False
+        options = {"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE}
+        if os.name == "nt":
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            options["start_new_session"] = True
+        command = [executable, "--cancel-file", self.cancel_file, *args]
+        self.process = subprocess.Popen(command, **options)
+        self.secret = secret
+
+    def wait(self):
+        """Run to completion. Returns an error message, or "" on success."""
+        try:
+            _, stderr = self.process.communicate(self.secret.encode("utf-8"))
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        finally:
+            self.secret = ""
+            shutil.rmtree(self.control, ignore_errors=True)
+        if self.process.returncode == 0:
+            return ""
+        return stderr[-3000:].decode("utf-8", "replace").strip() or "The operation failed."
+
+    def cancel(self):
+        self.cancelled = True
+        try:
+            Path(self.cancel_file).touch()
+        except OSError:
+            self.kill()
+
+    def kill(self):
+        if self.process.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 class BackupForm(ttk.Frame):
@@ -18,6 +85,7 @@ class BackupForm(ttk.Frame):
         self.source = tk.StringVar()
         self.output = tk.StringVar()
         self.audio = tk.StringVar()
+        self.temp = tk.StringVar()
         self.secret = tk.StringVar()
         self.confirm = tk.StringVar()
         self.field(0, "Source" if create else "Backup video", self.source)
@@ -31,11 +99,13 @@ class BackupForm(ttk.Frame):
         if create:
             self.field(2, "Soundtrack (optional)", self.audio)
             ttk.Button(self, text="Choose…", command=self.pick_audio).grid(row=2, column=2, sticky="w", padx=8)
-        self.field(3, "Passphrase", self.secret, masked=True)
+        self.field(3, "Temporary folder (optional)", self.temp)
+        ttk.Button(self, text="Choose…", command=self.pick_temp).grid(row=3, column=2, sticky="w", padx=8)
+        self.field(4, "Passphrase", self.secret, masked=True)
         if create:
-            self.field(4, "Confirm passphrase", self.confirm, masked=True)
+            self.field(5, "Confirm passphrase", self.confirm, masked=True)
         self.action = ttk.Button(self, text="Create backup" if create else "Restore files", command=self.submit)
-        self.action.grid(row=5, column=1, sticky="w", pady=(16, 0))
+        self.action.grid(row=6, column=1, sticky="w", pady=(16, 0))
 
     def field(self, row, title, variable, masked=False):
         ttk.Label(self, text=title).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=7)
@@ -44,10 +114,8 @@ class BackupForm(ttk.Frame):
 
     def select_source(self, value):
         if value:
-            path = Path(value)
             self.source.set(value)
-            self.output.set(str(path.with_suffix(".mp4") if self.create else
-                                path.with_name(path.stem + "-restored")))
+            self.output.set(suggest_output(value, self.create))
 
     def pick_file(self):
         self.select_source(filedialog.askopenfilename(title="Choose a file"))
@@ -57,11 +125,15 @@ class BackupForm(ttk.Frame):
 
     def pick_output(self):
         if self.create:
+            # The command never overwrites, so don't let the dialog offer to replace a file.
             value = filedialog.asksaveasfilename(title="Choose a new output video", defaultextension=".mp4",
-                                                  filetypes=[("MP4 video", "*.mp4")])
+                                                 filetypes=[("MP4 video", "*.mp4")], confirmoverwrite=False)
         else:
+            if not self.source.get():
+                messagebox.showinfo("Choose the video first", "Choose the backup video, then the restore location.")
+                return
             parent = filedialog.askdirectory(title="Choose the parent of the new restore folder")
-            value = str(Path(parent) / (Path(self.source.get()).stem + "-restored")) if parent else ""
+            value = str(Path(parent) / Path(suggest_output(self.source.get(), False)).name) if parent else ""
         if value:
             self.output.set(value)
 
@@ -70,6 +142,11 @@ class BackupForm(ttk.Frame):
             filetypes=[("Audio files", "*.wav *.mp3 *.flac *.m4a *.aac *.ogg"), ("All files", "*")])
         if value:
             self.audio.set(value)
+
+    def pick_temp(self):
+        value = filedialog.askdirectory(title="Choose a folder for the temporary archive")
+        if value:
+            self.temp.set(value)
 
     def submit(self):
         secret = self.secret.get()
@@ -86,6 +163,8 @@ class BackupForm(ttk.Frame):
                 "--output", self.output.get(), "--passphrase-stdin"]
         if self.create and self.audio.get():
             args.extend(["--audio", self.audio.get()])
+        if self.temp.get():
+            args.extend(["--temp-dir", self.temp.get()])
         self.secret.set("")
         self.confirm.set("")
         self.start(args, secret, self.output.get())
@@ -94,64 +173,82 @@ class BackupForm(ttk.Frame):
 def main(executable):
     root = tk.Tk()
     root.title("YouTube Storage")
-    root.minsize(640, 330)
+    root.minsize(640, 400)
     outer = ttk.Frame(root, padding=16)
     outer.pack(expand=True, fill="both")
     notebook = ttk.Notebook(outer)
     notebook.pack(expand=True, fill="both")
     results = queue.Queue()
     status = tk.StringVar(value="")
-    busy = False
+    state = {"job": None, "closing": False}
 
     def finish():
-        nonlocal busy
         try:
             error, destination = results.get_nowait()
         except queue.Empty:
             root.after(150, finish)
             return
-        busy = False
+        job = state["job"]
+        state["job"] = None
         progress.stop()
+        cancel_button.state(["disabled"])
         for form in forms:
             form.action.state(["!disabled"])
-        status.set("Operation failed" if error else "Saved to " + destination)
-        if error:
+        if state["closing"]:
+            root.destroy()
+            return
+        if job.cancelled:
+            status.set("Cancelled")
+        elif error:
+            status.set("Operation failed")
             messagebox.showerror("Backup operation failed", error)
+        else:
+            status.set("Saved to " + destination)
 
     def start(args, secret, destination):
-        nonlocal busy
-        if busy:
+        if state["job"]:
             return
-        busy = True
+        try:
+            job = Job(executable, args, secret)
+        except OSError as exc:
+            messagebox.showerror("Backup operation failed", str(exc))
+            return
+        state["job"] = job
         for form in forms:
             form.action.state(["disabled"])
+        cancel_button.state(["!disabled"])
         status.set("Creating video…" if args[0] == "compress" else "Restoring files…")
         progress.start()
-
-        def worker():
-            try:
-                result = subprocess.run([executable, *args], input=secret.encode("utf-8"),
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                error = "" if result.returncode == 0 else (
-                    result.stderr[-3000:].decode("utf-8", "replace").strip() or "The operation failed.")
-            except (OSError, ValueError) as exc:
-                error = str(exc)
-            results.put((error, destination))
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=lambda: results.put((job.wait(), destination)), daemon=True).start()
         root.after(150, finish)
+
+    def cancel():
+        job = state["job"]
+        if job and not job.cancelled:
+            job.cancel()
+            cancel_button.state(["disabled"])
+            status.set("Cancelling…")
+            root.after(CANCEL_GRACE * 1000, job.kill)
 
     forms = [BackupForm(notebook, True, start), BackupForm(notebook, False, start)]
     for form, title in zip(forms, ["Create backup", "Restore backup"]):
         notebook.add(form, text=title)
     progress = ttk.Progressbar(outer, mode="indeterminate")
     progress.pack(fill="x", pady=(12, 4))
-    ttk.Label(outer, textvariable=status, wraplength=580).pack(anchor="w")
+    bottom = ttk.Frame(outer)
+    bottom.pack(fill="x")
+    ttk.Label(bottom, textvariable=status, wraplength=480).pack(side="left", anchor="w")
+    cancel_button = ttk.Button(bottom, text="Cancel", command=cancel)
+    cancel_button.pack(side="right")
+    cancel_button.state(["disabled"])
+
     def close():
-        if busy:
-            messagebox.showinfo("Operation in progress", "Wait for the current operation to finish before closing.")
-        else:
+        if not state["job"]:
             root.destroy()
+        elif messagebox.askyesno("Operation in progress", "Cancel the current operation and close?"):
+            state["closing"] = True
+            cancel()
+
     root.protocol("WM_DELETE_WINDOW", close)
     root.mainloop()
 
