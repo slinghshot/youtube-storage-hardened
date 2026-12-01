@@ -1,11 +1,9 @@
 """Desktop frontend embedded in the youtube-storage executable."""
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -26,20 +24,14 @@ def suggest_output(source, create):
 
 
 class Job:
-    """One CLI command. Cancelling asks it to clean up (via a cancel file, which works even
-    where a windowless GUI can't send console signals), then kills it if it doesn't stop."""
+    """One CLI command, in its own process group. Cancelling sends SIGTERM so the command
+    stops FFmpeg and removes its partial output; kill() is the fallback if it doesn't stop."""
 
     def __init__(self, executable, args, secret):
-        self.control = tempfile.mkdtemp(prefix="youtube-storage-")
-        self.cancel_file = os.path.join(self.control, "cancel")
         self.cancelled = False
-        options = {"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE}
-        if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NO_WINDOW
-        else:
-            options["start_new_session"] = True
-        command = [executable, "--cancel-file", self.cancel_file, *args]
-        self.process = subprocess.Popen(command, **options)
+        self.process = subprocess.Popen([executable, *args], stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        start_new_session=True)
         self.secret = secret
 
     def wait(self):
@@ -50,7 +42,6 @@ class Job:
             return str(exc)
         finally:
             self.secret = ""
-            shutil.rmtree(self.control, ignore_errors=True)
         if self.process.returncode == 0:
             return ""
         return stderr[-3000:].decode("utf-8", "replace").strip() or "The operation failed."
@@ -58,22 +49,17 @@ class Job:
     def cancel(self):
         self.cancelled = True
         try:
-            Path(self.cancel_file).touch()
+            self.process.send_signal(signal.SIGTERM)
         except OSError:
             self.kill()
 
     def kill(self):
         if self.process.poll() is not None:
             return
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 class BackupForm(ttk.Frame):

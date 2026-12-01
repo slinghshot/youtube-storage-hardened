@@ -28,9 +28,6 @@ struct Cli {
     command: Option<Commands>,
     #[arg(long, global = true, hide = true)]
     passphrase_stdin: bool,
-    /// Cancel when this file appears (used by the desktop interface)
-    #[arg(long, global = true, hide = true)]
-    cancel_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -140,9 +137,6 @@ fn v2_candidates(secret: &str) -> [Zeroizing<String>; 3] {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let piped = cli.passphrase_stdin;
-    if let Some(path) = cli.cancel_file {
-        process::watch_cancel_file(path);
-    }
     let command = match cli.command {
         Some(command) => command,
         // Without a desktop session the GUI can't open, so show the commands instead.
