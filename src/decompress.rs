@@ -1,7 +1,7 @@
 use crate::{
     constants::*,
     process::{Limits, Outcome, Watchdog, CANCELLED},
-    Result,
+    space, Result,
 };
 use std::{
     cell::Cell,
@@ -55,8 +55,24 @@ impl Control<'_> {
     }
 }
 
-/// The video stream's average frame rate, if ffprobe is available and reports one.
-fn stream_rate(file: &Path) -> Option<f64> {
+/// What ffprobe reports about the video, when it is installed.
+struct Probe {
+    /// Average frame rate of the video stream.
+    rate: f64,
+    /// Container duration in seconds, if known.
+    duration: Option<f64>,
+}
+
+impl Probe {
+    /// Roughly the most payload this video can hold.
+    fn capacity(&self) -> Option<u64> {
+        let frames = (self.duration? * self.rate).ceil();
+        (frames.is_finite() && frames >= 0.0)
+            .then(|| (frames as u64 + 2).saturating_mul(FRAME_BYTES as u64))
+    }
+}
+
+fn probe(file: &Path) -> Option<Probe> {
     let mut child = Command::new("ffprobe")
         .args([
             "-v",
@@ -68,7 +84,7 @@ fn stream_rate(file: &Path) -> Option<f64> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=avg_frame_rate",
+            "stream=avg_frame_rate:format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
         ])
@@ -90,9 +106,14 @@ fn stream_rate(file: &Path) -> Option<f64> {
     if read.is_err() || !matches!(finished, Ok(Outcome::Exited(status)) if status.success()) {
         return None;
     }
-    let (numerator, denominator) = text.trim().split_once('/')?;
+    let mut lines = text.lines();
+    let (numerator, denominator) = lines.next()?.trim().split_once('/')?;
     let rate = numerator.parse::<f64>().ok()? / denominator.parse::<f64>().ok()?;
-    rate.is_finite().then_some(rate).filter(|rate| *rate > 0.0)
+    let duration = lines
+        .next()
+        .and_then(|line| line.trim().parse::<f64>().ok())
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+    (rate.is_finite() && rate > 0.0).then_some(Probe { rate, duration })
 }
 
 const VIDEO_FORMATS: &str = "mov,matroska,webm";
@@ -107,7 +128,8 @@ pub fn decode<T>(
         return Err("Expected a local regular video file".into());
     }
     let file = file.canonicalize()?;
-    let rate = stream_rate(&file);
+    let probe = probe(&file);
+    let rate = probe.as_ref().map(|probe| probe.rate);
     let mut child = Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -172,6 +194,19 @@ pub fn decode<T>(
                  A platform changed the frame rate, which usually makes the backup unrecoverable."
             );
             changed_rate = Some((rate, fps));
+        }
+        // A flipped high bit in the unauthenticated length shows up here, before any free-space
+        // check or passphrase prompt would act on it.
+        if let Some(capacity) = probe.as_ref().and_then(Probe::capacity) {
+            if size > capacity.saturating_mul(2).saturating_add(1 << 20) {
+                return Err(format!(
+                    "The backup header is damaged: it claims {} of data, but this video can \
+                     hold at most about {}.",
+                    space::human(size),
+                    space::human(capacity)
+                )
+                .into());
+            }
         }
         if size < 8 || size.checked_add(12).is_none() {
             return Err(format!(
@@ -329,5 +364,25 @@ impl<R: Read> Read for Frames<'_, R> {
         output[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
         self.offset += count;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_follows_duration_and_rate() {
+        let probe = Probe {
+            rate: 30.0,
+            duration: Some(4.633333),
+        };
+        // 139 frames plus a margin of two.
+        assert_eq!(probe.capacity(), Some(141 * FRAME_BYTES as u64));
+        let unknown = Probe {
+            rate: 30.0,
+            duration: None,
+        };
+        assert_eq!(unknown.capacity(), None);
     }
 }
