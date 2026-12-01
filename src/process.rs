@@ -35,18 +35,35 @@ impl Drop for Busy {
     }
 }
 
-/// On Ctrl-C or a termination request, let the running section clean up and exit.
-/// A second request, or one while nothing can clean up, exits at once.
+/// Let the running section clean up and exit. A second request, or one while nothing can
+/// clean up, exits at once.
+fn request_cancel() {
+    if CANCELLED.swap(true, Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst) == 0 {
+        eprintln!("Cancelled");
+        std::process::exit(130);
+    }
+    // The main thread may be blocked in a passphrase prompt; don't wait forever.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        eprintln!("Cancelled");
+        std::process::exit(130);
+    });
+}
+
+/// Cancel on Ctrl-C or a termination signal.
 pub fn install_cancel_handler() {
-    let _ = ctrlc::set_handler(|| {
-        if CANCELLED.swap(true, Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst) == 0 {
-            std::process::exit(130);
+    let _ = ctrlc::set_handler(request_cancel);
+}
+
+/// Cancel when `path` appears. The desktop interface uses this: on Windows a windowless
+/// GUI can't send console control events to the command it started.
+pub fn watch_cancel_file(path: std::path::PathBuf) {
+    std::thread::spawn(move || loop {
+        if path.exists() {
+            request_cancel();
+            return;
         }
-        // The main thread may be blocked in a passphrase prompt; don't wait forever.
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(5));
-            std::process::exit(130);
-        });
+        std::thread::sleep(Duration::from_millis(200));
     });
 }
 
