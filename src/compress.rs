@@ -14,6 +14,10 @@ use std::{
 const STALL: Duration = Duration::from_secs(300);
 /// Longest FFmpeg may take to flush and exit after the last frame.
 const EXIT_GRACE: Duration = Duration::from_secs(300);
+/// FFmpeg demuxers accepted for the soundtrack (mov covers M4A).
+const AUDIO_FORMATS: &str = "wav,mp3,flac,mov,aac,ogg";
+/// The soundtrack must decode at least this much 8 kHz mono audio (0.1 s).
+const MIN_AUDIO_BYTES: usize = 800;
 
 /// The video path: the given destination, or `<source name>.mp4` in the current folder.
 pub fn output_path(file: &Path, destination: Option<&Path>) -> Result<PathBuf> {
@@ -34,6 +38,60 @@ pub fn check_soundtrack(audio: &Path) -> Result<()> {
         Ok(_) => Err(format!("The soundtrack {audio:?} must be a local regular file").into()),
         Err(error) => Err(format!("Cannot open the soundtrack {audio:?}: {error}").into()),
     }
+}
+
+/// Decode up to one second of the soundtrack. A file that yields almost no audio would
+/// make the looping encoder spin forever, so it is rejected before any work starts.
+pub fn probe_soundtrack(audio: &Path) -> Result<()> {
+    check_soundtrack(audio)?;
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            AUDIO_FORMATS,
+            "-i",
+        ])
+        .arg(audio.canonicalize()?)
+        .args([
+            "-map", "0:a:0", "-t", "1", "-ac", "1", "-ar", "8000", "-f", "u8", "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().unwrap();
+    let limits = Limits {
+        total: Some(Duration::from_secs(10)),
+        stall: None,
+    };
+    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let mut samples = Vec::new();
+    let read = io::Read::read_to_end(&mut stdout, &mut samples);
+    drop(stdout);
+    match watchdog.finish(Duration::from_secs(5))? {
+        Outcome::Exited(status) if status.success() => {}
+        Outcome::Exited(_) => {
+            return Err(format!(
+                "Cannot read the soundtrack {audio:?} (see the FFmpeg message above). \
+                 Use a WAV, MP3, FLAC, M4A, AAC or Ogg file with an audio stream."
+            )
+            .into())
+        }
+        Outcome::Cancelled => return Err("Cancelled".into()),
+        _ => return Err(format!("Reading the soundtrack {audio:?} took too long").into()),
+    }
+    read?;
+    if samples.len() < MIN_AUDIO_BYTES {
+        return Err(format!(
+            "The soundtrack {audio:?} has less than 0.1 seconds of audio. Choose a longer \
+             file or omit --audio."
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Encode the payload into a new video at `output`. It is never overwritten.
@@ -77,7 +135,7 @@ pub fn encode(
                 "-protocol_whitelist",
                 "file",
                 "-format_whitelist",
-                "wav,mp3,flac,mov,aac,ogg",
+                AUDIO_FORMATS,
                 "-stream_loop",
                 "-1",
                 "-i",

@@ -104,7 +104,7 @@ fn run() -> Result<()> {
             let output = compress::output_path(&file, output.as_deref())?;
             check_new_path(&output, "output video")?;
             if let Some(audio) = &audio {
-                compress::check_soundtrack(audio)?;
+                compress::probe_soundtrack(audio)?;
             }
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
