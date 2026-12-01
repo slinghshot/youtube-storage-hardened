@@ -63,9 +63,10 @@ enum Commands {
         /// Maximum files and folders to restore (default 250,000; 4,096 with --legacy)
         #[arg(long)]
         max_entries: Option<usize>,
-        /// Maximum seconds FFmpeg may run
-        #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u32).range(1..))]
-        decode_timeout_secs: u32,
+        /// Maximum seconds decoding may take (default: no limit once the passphrase is
+        /// verified, as long as frames keep arriving)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        decode_timeout_secs: Option<u32>,
         /// Accept an old unauthenticated ZIP backup
         #[arg(long)]
         legacy: bool,
@@ -98,6 +99,14 @@ fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
         return Err("Empty password".into());
     }
     Ok(value)
+}
+
+/// Ask for a passphrase with the decoder's clocks stopped.
+fn prompt(control: &decompress::Control, text: &str, piped: bool) -> Result<Zeroizing<String>> {
+    control.pause();
+    let secret = password(text, piped);
+    control.resume();
+    secret
 }
 
 /// `echo` adds a newline that the terminal prompt and the GUI never send. Remove one.
@@ -194,41 +203,51 @@ fn run() -> Result<()> {
             check_new_path(&output, "restore folder")?;
             let temp_dir = temp_folder(temp_dir)?;
             let mut zip = tempfile::tempfile_in(&temp_dir)?;
-            let authenticated = decompress::decode(&file, decode_timeout_secs, |size, input| {
-                let mut magic = [0; 8];
-                input.read_exact(&mut magic)?;
-                let format = classify(&magic, legacy)?;
-                space::require(&temp_dir, size, "the temporary archive")?;
-                match format {
-                    Format::V2 => {
-                        let secret = password("Backup passphrase: ", piped)?;
-                        let candidates = v2_candidates(&secret);
-                        let candidates = candidates.each_ref().map(|c| c.as_str());
-                        encryption::decrypt(input, size, &candidates, &mut zip)?;
-                        Ok(true)
-                    }
-                    Format::V1 => {
-                        if size > constants::LEGACY_MAX_PAYLOAD as u64 {
-                            return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+            let authenticated =
+                decompress::decode(&file, decode_timeout_secs, |size, input, control| {
+                    let mut magic = [0; 8];
+                    input.read_exact(&mut magic)?;
+                    let format = classify(&magic, legacy)?;
+                    space::require(&temp_dir, size, "the temporary archive")?;
+                    match format {
+                        Format::V2 => {
+                            let secret = prompt(control, "Backup passphrase: ", piped)?;
+                            let candidates = v2_candidates(&secret);
+                            let candidates = candidates.each_ref().map(|c| c.as_str());
+                            let authenticated = || control.authenticated();
+                            encryption::decrypt_with(
+                                input,
+                                size,
+                                &candidates,
+                                authenticated,
+                                &mut zip,
+                            )?;
+                            Ok(true)
                         }
-                        let secret = password("Backup passphrase: ", piped)?;
-                        let mut data = Vec::new();
-                        input.read_to_end(&mut data)?;
-                        zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
-                        Ok(true)
-                    }
-                    Format::Legacy => {
-                        let limit =
-                            max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64);
-                        if size > limit {
-                            return Err("Legacy ZIP exceeds the restore byte limit".into());
+                        Format::V1 => {
+                            if size > constants::LEGACY_MAX_PAYLOAD as u64 {
+                                return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+                            }
+                            control.allow_for(size);
+                            let secret = prompt(control, "Backup passphrase: ", piped)?;
+                            let mut data = Vec::new();
+                            input.read_to_end(&mut data)?;
+                            zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
+                            Ok(true)
                         }
-                        zip.write_all(&magic)?;
-                        io::copy(input, &mut zip)?;
-                        Ok(false)
+                        Format::Legacy => {
+                            let limit =
+                                max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64);
+                            if size > limit {
+                                return Err("Legacy ZIP exceeds the restore byte limit".into());
+                            }
+                            control.allow_for(size);
+                            zip.write_all(&magic)?;
+                            io::copy(input, &mut zip)?;
+                            Ok(false)
+                        }
                     }
-                }
-            })?;
+                })?;
             zip.seek(SeekFrom::Start(0))?;
             let secret = (!authenticated && old_password)
                 .then(|| password("Legacy ZIP password: ", piped))

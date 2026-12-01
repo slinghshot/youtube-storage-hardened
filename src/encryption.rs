@@ -93,17 +93,25 @@ fn encrypt_with_salt(
 const WRONG_PASSPHRASE: &str =
     "Decryption failed: incorrect passphrase, or the start of the video is damaged";
 
+#[cfg(test)]
+fn decrypt(input: impl Read, size: u64, candidates: &[&str], zip: impl Write) -> Result<()> {
+    decrypt_with(input, size, candidates, || {}, zip)
+}
+
 /// The caller has consumed the magic. Size includes the magic and salt.
 ///
 /// Each candidate passphrase is tried on the first record. The first one that
 /// authenticates decrypts the rest, so a later failure means damaged data, not a
-/// wrong passphrase.
-pub fn decrypt(
+/// wrong passphrase. `on_authenticated` runs once the first record (and with it the
+/// total size, which is in the associated data) has been authenticated.
+pub fn decrypt_with(
     mut input: impl Read,
     size: u64,
     candidates: &[&str],
+    on_authenticated: impl FnOnce(),
     mut zip: impl Write,
 ) -> Result<()> {
+    let mut on_authenticated = Some(on_authenticated);
     let aad = associated_data(size);
     let mut remaining = size
         .checked_sub(HEADER_SIZE)
@@ -146,6 +154,9 @@ pub fn decrypt(
                 }
                 if active.is_none() {
                     return Err(WRONG_PASSPHRASE.into());
+                }
+                if let Some(hook) = on_authenticated.take() {
+                    hook();
                 }
             }
         }
