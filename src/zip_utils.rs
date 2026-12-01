@@ -141,12 +141,15 @@ pub fn restore(
     if archive.len() > MAX_ENTRIES {
         return Err("Too many archive entries".into());
     }
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     builder
         .create(output)
         .map_err(|error| format!("Cannot create the restore folder {output:?}: {error}"))?;
