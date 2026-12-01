@@ -3,7 +3,7 @@ use aes_gcm::{
     aead::{Aead, AeadInPlace, KeyInit},
     Aes256Gcm, Nonce, Tag,
 };
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{rngs::OsRng, RngCore};
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
@@ -15,9 +15,17 @@ const TAG_SIZE: usize = 16;
 const CHUNK_SIZE: u64 = 1 << 20;
 const HEADER_SIZE: u64 = MAGIC.len() as u64 + SALT_SIZE as u64;
 
+// YTSTORE1 and YTSTORE2 keys use exactly these settings (the argon2 0.5 defaults).
+// They are spelled out so a dependency upgrade can never change existing keys.
+const KDF_MEMORY_KIB: u32 = 19 * 1024;
+const KDF_ITERATIONS: u32 = 2;
+const KDF_LANES: u32 = 1;
+
 fn derive_key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let params = Params::new(KDF_MEMORY_KIB, KDF_ITERATIONS, KDF_LANES, Some(32))
+        .map_err(|error| format!("Invalid key derivation settings: {error}"))?;
     let mut key = Zeroizing::new([0u8; 32]);
-    Argon2::default()
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password.as_bytes(), salt, &mut *key)
         .map_err(|error| format!("Key derivation failed: {error}"))?;
     Ok(key)
