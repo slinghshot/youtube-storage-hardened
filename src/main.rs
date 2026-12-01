@@ -7,7 +7,7 @@ mod zip_utils;
 
 use clap::{Parser, Subcommand};
 use std::{
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -61,13 +61,22 @@ enum Commands {
     },
 }
 
+const MAX_PASSPHRASE: usize = 65536;
+
 fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
-    let mut value = Zeroizing::new(String::new());
+    // Sized up front so the secret is never copied by a reallocation.
+    let mut value = Zeroizing::new(String::with_capacity(MAX_PASSPHRASE + 1));
     if piped {
-        io::stdin().take(65537).read_to_string(&mut value)?;
-        if value.len() > 65536 {
+        if io::stdin().is_terminal() {
+            return Err("--passphrase-stdin expects the passphrase on piped input".into());
+        }
+        io::stdin()
+            .take(MAX_PASSPHRASE as u64 + 1)
+            .read_to_string(&mut value)?;
+        if value.len() > MAX_PASSPHRASE {
             return Err("Passphrase too long".into());
         }
+        trim_line_ending(&mut value);
     } else {
         *value = rpassword::prompt_password(prompt)?;
     }
@@ -75,6 +84,28 @@ fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
         return Err("Empty password".into());
     }
     Ok(value)
+}
+
+/// `echo` adds a newline that the terminal prompt and the GUI never send. Remove one.
+fn trim_line_ending(value: &mut String) {
+    let trimmed = value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .map(str::len);
+    if let Some(len) = trimmed {
+        // Truncation keeps the removed bytes inside the zeroized allocation.
+        value.truncate(len);
+    }
+}
+
+/// YTSTORE2 backups made with `echo pass | ... --passphrase-stdin` before newline stripping
+/// was added used the newline as part of the passphrase. Try those variants too.
+fn v2_candidates(secret: &str) -> [Zeroizing<String>; 3] {
+    [
+        Zeroizing::new(secret.to_owned()),
+        Zeroizing::new(format!("{secret}\n")),
+        Zeroizing::new(format!("{secret}\r\n")),
+    ]
 }
 
 fn run() -> Result<()> {
@@ -136,7 +167,9 @@ fn run() -> Result<()> {
                 match classify(&magic, legacy)? {
                     Format::V2 => {
                         let secret = password("Backup passphrase: ", piped)?;
-                        encryption::decrypt(input, size, &[&secret], &mut zip)?;
+                        let candidates = v2_candidates(&secret);
+                        let candidates = candidates.each_ref().map(|c| c.as_str());
+                        encryption::decrypt(input, size, &candidates, &mut zip)?;
                         Ok(true)
                     }
                     Format::V1 => {
@@ -265,6 +298,21 @@ mod tests {
             assert!(check_new_path(&dangling, "output video").is_err());
         }
         check_new_path(&temp.path().join("new.mp4"), "output video")
+    }
+
+    #[test]
+    fn trims_one_line_ending() {
+        for (input, expected) in [
+            ("pw\n", "pw"),
+            ("pw\r\n", "pw"),
+            ("pw", "pw"),
+            ("pw\n\n", "pw\n"),
+            (" pw ", " pw "),
+        ] {
+            let mut value = input.to_owned();
+            trim_line_ending(&mut value);
+            assert_eq!(value, expected);
+        }
     }
 
     #[test]
