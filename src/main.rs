@@ -36,7 +36,8 @@ enum Commands {
         /// Destination MP4 file
         #[arg(long)]
         output: Option<PathBuf>,
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=120))]
+        /// Frames per second (at most 60, since platforms drop frames above that)
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
         fps: u32,
     },
     /// Restore a backup into a new private directory

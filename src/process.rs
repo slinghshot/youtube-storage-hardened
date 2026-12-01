@@ -1,11 +1,13 @@
-//! Supervises an FFmpeg child: optional total deadline, cancellation, and reporting whether the child exited on its own or was killed.
+//! Supervises an FFmpeg child: an optional total deadline, stall detection,
+//! cancellation, and whether the child exited on its own or was killed.
 
 use std::{
     io,
     process::{Child, ExitStatus},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
+        Arc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -20,6 +22,8 @@ const POLL: Duration = Duration::from_millis(100);
 pub struct Limits {
     /// Maximum running time.
     pub total: Option<Duration>,
+    /// Maximum time between progress reports.
+    pub stall: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -31,6 +35,8 @@ pub enum Outcome {
     Killed,
     /// The total deadline passed.
     TimedOut,
+    /// No progress was reported within the stall limit.
+    Stalled,
     Cancelled,
 }
 
@@ -41,17 +47,27 @@ enum Event {
 
 pub struct Watchdog {
     events: Option<Sender<Event>>,
+    progress: Arc<AtomicU64>,
     thread: Option<JoinHandle<io::Result<Outcome>>>,
 }
 
 impl Watchdog {
     pub fn start(child: Child, limits: Limits, cancelled: &'static AtomicBool) -> Self {
         let (events, receiver) = mpsc::channel();
-        let thread = std::thread::spawn(move || supervise(child, limits, cancelled, receiver));
+        let progress = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&progress);
+        let thread =
+            std::thread::spawn(move || supervise(child, limits, cancelled, &counter, receiver));
         Self {
             events: Some(events),
+            progress,
             thread: Some(thread),
         }
+    }
+
+    /// Record that the child is still making progress (resets the stall timer).
+    pub fn progress(&self) {
+        self.progress.fetch_add(1, Ordering::Relaxed);
     }
 
     fn send(&self, event: Event) {
@@ -105,9 +121,11 @@ fn supervise(
     mut child: Child,
     limits: Limits,
     cancelled: &AtomicBool,
+    progress: &AtomicU64,
     events: mpsc::Receiver<Event>,
 ) -> io::Result<Outcome> {
     let start = Instant::now();
+    let (mut seen, mut last_progress) = (0, start);
     loop {
         match events.recv_timeout(POLL) {
             Ok(Event::Finish(grace)) => {
@@ -134,6 +152,15 @@ fn supervise(
         if limits.total.is_some_and(|limit| start.elapsed() >= limit) {
             return stop(&mut child, Outcome::TimedOut);
         }
+        let count = progress.load(Ordering::Relaxed);
+        if count != seen {
+            (seen, last_progress) = (count, Instant::now());
+        } else if limits
+            .stall
+            .is_some_and(|limit| last_progress.elapsed() >= limit)
+        {
+            return stop(&mut child, Outcome::Stalled);
+        }
     }
 }
 
@@ -152,10 +179,26 @@ mod tests {
     fn total_deadline_kills() {
         let limits = Limits {
             total: Some(Duration::from_millis(300)),
+            stall: None,
         };
         let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
         std::thread::sleep(Duration::from_millis(700));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::TimedOut));
+    }
+
+    #[test]
+    fn stall_without_progress_kills() {
+        let limits = Limits {
+            total: None,
+            stall: Some(Duration::from_millis(400)),
+        };
+        let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(150));
+            watchdog.progress();
+        }
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(matches!(watchdog.abort().unwrap(), Outcome::Stalled));
     }
 
     #[test]

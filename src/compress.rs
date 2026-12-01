@@ -1,9 +1,19 @@
-use crate::{constants::*, Result};
+use crate::{
+    constants::*,
+    process::{Limits, Outcome, Watchdog, CANCELLED},
+    Result,
+};
 use std::{
     io::{self, Write},
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
+
+/// Longest FFmpeg may go without accepting a frame (key derivation runs in this window too).
+const STALL: Duration = Duration::from_secs(300);
+/// Longest FFmpeg may take to flush and exit after the last frame.
+const EXIT_GRACE: Duration = Duration::from_secs(300);
 
 pub fn encode(
     file: &Path,
@@ -89,8 +99,15 @@ pub fn encode(
         .arg(temp.path().canonicalize()?)
         .stdin(Stdio::piped())
         .spawn()?;
+    let stdin = child.stdin.take().unwrap();
+    let limits = Limits {
+        total: None,
+        stall: Some(STALL),
+    };
+    let watchdog = Watchdog::start(child, limits, &CANCELLED);
     let mut frames = FrameWriter {
-        output: child.stdin.take().unwrap(),
+        output: stdin,
+        watchdog: &watchdog,
         pixels: vec![0; WIDTH * HEIGHT],
         bytes: [0; FRAME_BYTES],
         used: 0,
@@ -105,28 +122,57 @@ pub fn encode(
         }
         Ok(())
     })();
+    // Closing stdin tells FFmpeg the video is complete.
     drop(frames);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    if !status.success() {
-        return Err("FFmpeg encoding failed".into());
+    let pipe_closed = result.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+    });
+    let outcome = if result.is_ok() {
+        watchdog.finish(EXIT_GRACE)?
+    } else if pipe_closed {
+        // FFmpeg stopped reading; its exit status (and stderr above) explain why.
+        watchdog.finish(Duration::from_secs(10))?
+    } else {
+        watchdog.abort()?
+    };
+    match (result, outcome) {
+        (_, Outcome::Cancelled) => return Err("Cancelled".into()),
+        (_, Outcome::Stalled) => {
+            return Err(format!(
+                "FFmpeg stopped accepting video frames for {} seconds",
+                STALL.as_secs()
+            )
+            .into())
+        }
+        (_, Outcome::Exited(status)) if !status.success() => {
+            return Err(format!("FFmpeg encoding failed ({status})").into())
+        }
+        (Err(error), _) => return Err(error),
+        (Ok(()), Outcome::Exited(_)) => {}
+        (Ok(()), _) => {
+            return Err(format!(
+                "FFmpeg did not finish within {} seconds after the last frame",
+                EXIT_GRACE.as_secs()
+            )
+            .into())
+        }
     }
     temp.persist_noclobber(output)?;
     println!("Created {}", output.display());
     Ok(())
 }
 
-struct FrameWriter<W> {
+struct FrameWriter<'a, W> {
     output: W,
+    watchdog: &'a Watchdog,
     pixels: Vec<u8>,
     bytes: [u8; FRAME_BYTES],
     used: usize,
 }
 
-impl<W: Write> FrameWriter<W> {
+impl<W: Write> FrameWriter<'_, W> {
     fn write_frame(&mut self) -> io::Result<()> {
         for (y, rows) in self.pixels.chunks_exact_mut(WIDTH * BLOCK).enumerate() {
             let (row, rest) = rows.split_at_mut(WIDTH);
@@ -139,11 +185,13 @@ impl<W: Write> FrameWriter<W> {
                 other.copy_from_slice(row);
             }
         }
-        self.output.write_all(&self.pixels)
+        self.output.write_all(&self.pixels)?;
+        self.watchdog.progress();
+        Ok(())
     }
 }
 
-impl<W: Write> Write for FrameWriter<W> {
+impl<W: Write> Write for FrameWriter<'_, W> {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         let count = input.len().min(FRAME_BYTES - self.used);
         self.bytes[self.used..self.used + count].copy_from_slice(&input[..count]);

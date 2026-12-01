@@ -56,6 +56,7 @@ pub fn decode<T>(
     let mut stdout = child.stdout.take().unwrap();
     let limits = Limits {
         total: Some(Duration::from_secs(u64::from(timeout_secs))),
+        stall: None,
     };
     let watchdog = Watchdog::start(child, limits, &CANCELLED);
     let mut frames = Frames::new(&mut stdout);
