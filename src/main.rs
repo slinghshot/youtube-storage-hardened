@@ -2,18 +2,23 @@ mod compress;
 mod constants;
 mod decompress;
 mod encryption;
+mod process;
 mod zip_utils;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::{
-    io::{self, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Back up a file or folder as encrypted black-and-white video frames, and restore it.
+///
+/// Run with no command to open the desktop interface.
 #[derive(Parser)]
+#[command(version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -35,7 +40,8 @@ enum Commands {
         /// Destination MP4 file
         #[arg(long)]
         output: Option<PathBuf>,
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=120))]
+        /// Frames per second (at most 60, since platforms drop frames above that)
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
         fps: u32,
     },
     /// Restore a backup into a new private directory
@@ -59,13 +65,22 @@ enum Commands {
     },
 }
 
+const MAX_PASSPHRASE: usize = 65536;
+
 fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
-    let mut value = Zeroizing::new(String::new());
+    // Sized up front so the secret is never copied by a reallocation.
+    let mut value = Zeroizing::new(String::with_capacity(MAX_PASSPHRASE + 1));
     if piped {
-        io::stdin().take(65537).read_to_string(&mut value)?;
-        if value.len() > 65536 {
+        if io::stdin().is_terminal() {
+            return Err("--passphrase-stdin expects the passphrase on piped input".into());
+        }
+        io::stdin()
+            .take(MAX_PASSPHRASE as u64 + 1)
+            .read_to_string(&mut value)?;
+        if value.len() > MAX_PASSPHRASE {
             return Err("Passphrase too long".into());
         }
+        trim_line_ending(&mut value);
     } else {
         *value = rpassword::prompt_password(prompt)?;
     }
@@ -75,17 +90,47 @@ fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
     Ok(value)
 }
 
+/// `echo` adds a newline that the terminal prompt and the GUI never send. Remove one.
+fn trim_line_ending(value: &mut String) {
+    let trimmed = value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .map(str::len);
+    if let Some(len) = trimmed {
+        // Truncation keeps the removed bytes inside the zeroized allocation.
+        value.truncate(len);
+    }
+}
+
+/// YTSTORE2 backups made with `echo pass | ... --passphrase-stdin` before newline stripping
+/// was added used the newline as part of the passphrase. Try those variants too.
+fn v2_candidates(secret: &str) -> [Zeroizing<String>; 3] {
+    [
+        Zeroizing::new(secret.to_owned()),
+        Zeroizing::new(format!("{secret}\n")),
+        Zeroizing::new(format!("{secret}\r\n")),
+    ]
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let piped = cli.passphrase_stdin;
-    match cli.command.unwrap_or(Commands::Gui) {
+    let command = match cli.command {
+        Some(command) => command,
+        // Without a desktop session the GUI can't open, so show the commands instead.
+        None if !display_available() => {
+            Cli::command().print_help()?;
+            return Ok(());
+        }
+        None => Commands::Gui,
+    };
+    match command {
         Commands::Gui => {
-            let python = if cfg!(windows) { "pythonw" } else { "python3" };
-            let status = std::process::Command::new(python)
+            let status = python_command()?
                 .args(["-I", "-c", include_str!("gui.py")])
                 .arg(std::env::current_exe()?)
                 .status()
-                .map_err(|e| format!("Could not launch {python}. Install Python 3 with Tk: {e}"))?;
+                .map_err(|e| format!("Could not launch Python. Install Python 3 with Tk: {e}"))?;
             if !status.success() {
                 return Err(
                     "GUI failed to start. Check Python 3, Tk and the desktop display.".into(),
@@ -99,6 +144,11 @@ fn run() -> Result<()> {
             audio,
             output,
         } => {
+            let output = compress::output_path(&file, output.as_deref())?;
+            check_new_path(&output, "output video")?;
+            if let Some(audio) = &audio {
+                compress::probe_soundtrack(audio)?;
+            }
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
@@ -106,8 +156,7 @@ fn run() -> Result<()> {
             let zip = zip_utils::create_zip(&file)?;
             let size = zip.metadata()?.len();
             compress::encode(
-                &file,
-                output.as_deref(),
+                &output,
                 audio.as_deref(),
                 fps,
                 encryption::encrypted_size(size)?,
@@ -122,36 +171,40 @@ fn run() -> Result<()> {
             max_restore_bytes,
             decode_timeout_secs,
         } => {
+            check_new_path(&output, "restore folder")?;
             let mut zip = tempfile::tempfile()?;
             let authenticated = decompress::decode(&file, decode_timeout_secs, |size, input| {
                 let mut magic = [0; 8];
                 input.read_exact(&mut magic)?;
-                if &magic == encryption::MAGIC {
-                    let secret = password("Backup passphrase: ", piped)?;
-                    encryption::decrypt(input, size, &secret, &mut zip)?;
-                    return Ok(true);
-                }
-                if &magic == encryption::V1_MAGIC {
-                    if size > constants::LEGACY_MAX_PAYLOAD as u64 {
-                        return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+                match classify(&magic, legacy)? {
+                    Format::V2 => {
+                        let secret = password("Backup passphrase: ", piped)?;
+                        let candidates = v2_candidates(&secret);
+                        let candidates = candidates.each_ref().map(|c| c.as_str());
+                        encryption::decrypt(input, size, &candidates, &mut zip)?;
+                        Ok(true)
                     }
-                    let secret = password("Backup passphrase: ", piped)?;
-                    let mut data = Vec::new();
-                    input.read_to_end(&mut data)?;
-                    zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
-                    return Ok(true);
+                    Format::V1 => {
+                        if size > constants::LEGACY_MAX_PAYLOAD as u64 {
+                            return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+                        }
+                        let secret = password("Backup passphrase: ", piped)?;
+                        let mut data = Vec::new();
+                        input.read_to_end(&mut data)?;
+                        zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
+                        Ok(true)
+                    }
+                    Format::Legacy => {
+                        let limit =
+                            max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64);
+                        if size > limit {
+                            return Err("Legacy ZIP exceeds the restore byte limit".into());
+                        }
+                        zip.write_all(&magic)?;
+                        io::copy(input, &mut zip)?;
+                        Ok(false)
+                    }
                 }
-                if !legacy || !magic.starts_with(b"PK") {
-                    return Err(
-                        "Unknown or unauthenticated backup. Old backups require --legacy".into(),
-                    );
-                }
-                if size > max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64) {
-                    return Err("Legacy ZIP exceeds the restore byte limit".into());
-                }
-                zip.write_all(&magic)?;
-                io::copy(input, &mut zip)?;
-                Ok(false)
             })?;
             zip.seek(SeekFrom::Start(0))?;
             let secret = (!authenticated && old_password)
@@ -162,13 +215,169 @@ fn run() -> Result<()> {
             } else {
                 constants::LEGACY_MAX_EXPANDED
             });
-            zip_utils::restore(zip, &output, secret.as_ref().map(|p| p.as_str()), limit)
+            zip_utils::restore(
+                zip,
+                &output,
+                secret.as_ref().map(|p| p.as_str()),
+                limit,
+                !authenticated,
+            )
         }
     }
 }
+
+fn display_available() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// The Python interpreter for the GUI.
+#[cfg(not(windows))]
+fn python_command() -> Result<std::process::Command> {
+    Ok(std::process::Command::new("python3"))
+}
+
+/// The Python interpreter for the GUI. Windows would also search the executable's own
+/// folder (often Downloads), so PATH is searched here without it. The python.org
+/// installer doesn't add python to PATH by default, but its `pyw` launcher is.
+#[cfg(windows)]
+fn python_command() -> Result<std::process::Command> {
+    let own = std::env::current_exe()?
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for (program, args) in [("pythonw.exe", &[][..]), ("pyw.exe", &["-3"][..])] {
+        let found = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .filter(|dir| own.is_none() || dir.canonicalize().ok() != own)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file());
+        if let Some(found) = found {
+            let mut command = std::process::Command::new(found);
+            command.args(args);
+            return Ok(command);
+        }
+    }
+    Err("Could not find Python. Install Python 3 with Tk from python.org.".into())
+}
+
+/// Fail before any slow work if `path` exists (even as a dangling link) or its folder doesn't.
+fn check_new_path(path: &Path, what: &str) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(_) => {
+            return Err(format!("The {what} {path:?} already exists. Choose a new name.").into())
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("Cannot check the {what} {path:?}: {error}").into())
+        }
+        Err(_) => {}
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!("The folder {parent:?} for the {what} does not exist").into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Format {
+    V2,
+    V1,
+    Legacy,
+}
+
+/// Identify the payload from its first eight bytes.
+fn classify(magic: &[u8; 8], legacy: bool) -> Result<Format> {
+    if magic == encryption::MAGIC {
+        Ok(Format::V2)
+    } else if magic == encryption::V1_MAGIC {
+        Ok(Format::V1)
+    } else if !magic.starts_with(b"PK") {
+        Err(format!(
+            "Not a recognized backup, or the start of the video is too damaged to read \
+             (found \"{}\")",
+            magic.escape_ascii()
+        )
+        .into())
+    } else if legacy {
+        Ok(Format::Legacy)
+    } else {
+        Err(
+            "This is an unencrypted backup from version 0.2 or earlier. Restore it with \
+             --legacy into a new folder. Its contents are not authenticated."
+                .into(),
+        )
+    }
+}
+
 fn main() {
+    process::install_cancel_handler();
     if let Err(error) = run() {
         eprintln!("Error: {error}");
-        std::process::exit(1);
+        let cancelled = process::CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
+        std::process::exit(if cancelled { 130 } else { 1 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_paths_must_not_exist_and_need_a_folder() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let existing = temp.path().join("existing.mp4");
+        std::fs::write(&existing, b"")?;
+        assert!(check_new_path(&existing, "output video")
+            .unwrap_err()
+            .to_string()
+            .contains("already exists"));
+        let orphan = temp.path().join("missing").join("out");
+        assert!(check_new_path(&orphan, "restore folder")
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist"));
+        #[cfg(unix)]
+        {
+            let dangling = temp.path().join("dangling");
+            std::os::unix::fs::symlink(temp.path().join("nowhere"), &dangling)?;
+            assert!(check_new_path(&dangling, "output video").is_err());
+        }
+        check_new_path(&temp.path().join("new.mp4"), "output video")
+    }
+
+    #[test]
+    fn trims_one_line_ending() {
+        for (input, expected) in [
+            ("pw\n", "pw"),
+            ("pw\r\n", "pw"),
+            ("pw", "pw"),
+            ("pw\n\n", "pw\n"),
+            (" pw ", " pw "),
+        ] {
+            let mut value = input.to_owned();
+            trim_line_ending(&mut value);
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn classifies_backup_formats() {
+        assert_eq!(classify(b"YTSTORE2", false).unwrap(), Format::V2);
+        assert_eq!(classify(b"YTSTORE1", false).unwrap(), Format::V1);
+        assert_eq!(
+            classify(b"PK\x03\x04\0\0\0\0", true).unwrap(),
+            Format::Legacy
+        );
+        let legacy = classify(b"PK\x03\x04\0\0\0\0", false).unwrap_err();
+        assert!(legacy.to_string().contains("--legacy"));
+        let damaged = classify(b"YTSTORE\xb2", true).unwrap_err();
+        assert!(damaged.to_string().contains("too damaged"), "{damaged}");
+        assert!(!damaged.to_string().contains("--legacy"));
     }
 }

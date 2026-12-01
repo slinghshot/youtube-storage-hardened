@@ -2,12 +2,14 @@
 name = "youtube-storage"
 version = "0.3.0"
 edition = "2021"
+rust-version = "1.95"
 
 [dependencies]
 aes-gcm = "0.10"
 argon2 = "0.5"
 cap-std = "3"
 clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
 rand = "0.8"
 rpassword = "7"
 tempfile = "3"

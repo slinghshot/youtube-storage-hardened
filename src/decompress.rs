@@ -1,8 +1,13 @@
-use crate::{constants::*, Result};
+use crate::{
+    constants::*,
+    process::{Limits, Outcome, Watchdog, CANCELLED},
+    Result,
+};
 use std::{
     io::{self, Read},
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
 
 pub fn decode<T>(
@@ -49,41 +54,78 @@ pub fn decode<T>(
         .stdout(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().unwrap();
-    let (done, signal) = std::sync::mpsc::channel::<()>();
-    std::thread::scope(|scope| {
-        let supervisor = scope.spawn(move || -> std::io::Result<bool> {
-            let timeout = matches!(
-                signal.recv_timeout(std::time::Duration::from_secs(u64::from(timeout_secs))),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            );
-            let _ = child.kill();
-            child.wait()?;
-            Ok(timeout)
-        });
-        let result = (|| {
-            let mut frames = Frames::new(&mut stdout);
-            let mut header = [0; 12];
-            frames.read_exact(&mut header)?;
-            let size = u64::from_le_bytes(header[..8].try_into()?);
-            if size < 8 || size.checked_add(12).is_none() {
-                return Err("Invalid archive length".into());
-            }
-            let mut payload = frames.take(size);
-            let archive = consume(size, &mut payload)?;
-            if payload.limit() != 0 {
-                return Err("Truncated video payload".into());
-            }
-            Ok(archive)
-        })();
-        drop(done);
-        if supervisor
-            .join()
-            .map_err(|_| "Decoder supervisor failed")??
-        {
-            return Err(format!("Decoding exceeded {timeout_secs} seconds").into());
+    let limits = Limits {
+        total: Some(Duration::from_secs(u64::from(timeout_secs))),
+        stall: None,
+    };
+    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let mut frames = Frames::new(&mut stdout);
+    let mut header = None;
+    let result = (|| {
+        let mut bytes = [0; 12];
+        frames.read_exact(&mut bytes)?;
+        let size = u64::from_le_bytes(bytes[..8].try_into()?);
+        let fps = u32::from_le_bytes(bytes[8..].try_into()?);
+        header = Some((size, fps));
+        if size < 8 || size.checked_add(12).is_none() {
+            return Err(format!(
+                "Not a backup video, or its header is damaged (payload length {size})"
+            )
+            .into());
         }
-        result
+        let mut payload = (&mut frames).take(size);
+        let archive = consume(size, &mut payload)?;
+        if payload.limit() != 0 {
+            return Err("Truncated video payload".into());
+        }
+        Ok(archive)
+    })();
+    let (frames_read, ended) = (frames.count, frames.ended);
+    // A payload that was read and authenticated completely wins over a late timer.
+    let error = match result {
+        Ok(archive) => {
+            drop(stdout);
+            watchdog.abort()?;
+            return Ok(archive);
+        }
+        Err(error) => error,
+    };
+    // When the frames ran out, let FFmpeg finish so its own exit status is visible.
+    let outcome = if ended {
+        watchdog.finish(Duration::from_secs(5))?
+    } else {
+        drop(stdout);
+        watchdog.abort()?
+    };
+    Err(match outcome {
+        Outcome::TimedOut => format!("Decoding exceeded {timeout_secs} seconds").into(),
+        Outcome::Cancelled => "Cancelled".into(),
+        Outcome::Exited(status) if ended && !status.success() => format!(
+            "FFmpeg could not decode the video after {frames_read} frames ({status}). \
+             The file may be damaged or incomplete."
+        )
+        .into(),
+        _ if ended => ended_early(frames_read, header),
+        _ => error,
     })
+}
+
+fn ended_early(frames: u64, header: Option<(u64, u32)>) -> Box<dyn std::error::Error> {
+    let Some((size, fps)) = header else {
+        return "The video has no frames. It is not a backup video.".into();
+    };
+    let available = (frames * FRAME_BYTES as u64).saturating_sub(12).min(size);
+    let damaged = if (1..=120).contains(&fps) {
+        ""
+    } else {
+        " The backup header looks damaged."
+    };
+    format!(
+        "The video ended after {frames} frames, with {available} of {size} payload bytes. \
+         The download may be incomplete, the platform may have changed the frame rate, \
+         or the backup header may be damaged.{damaged}"
+    )
+    .into()
 }
 
 struct Frames<R> {
@@ -91,6 +133,10 @@ struct Frames<R> {
     pixels: Vec<u8>,
     bytes: [u8; FRAME_BYTES],
     offset: usize,
+    /// Complete frames decoded so far.
+    count: u64,
+    /// The decoder output ended before a requested frame.
+    ended: bool,
 }
 
 impl<R: Read> Frames<R> {
@@ -100,6 +146,8 @@ impl<R: Read> Frames<R> {
             pixels: vec![0; WIDTH * HEIGHT],
             bytes: [0; FRAME_BYTES],
             offset: FRAME_BYTES,
+            count: 0,
+            ended: false,
         }
     }
 }
@@ -110,7 +158,11 @@ impl<R: Read> Read for Frames<R> {
             return Ok(0);
         }
         if self.offset == FRAME_BYTES {
-            self.input.read_exact(&mut self.pixels)?;
+            if let Err(error) = self.input.read_exact(&mut self.pixels) {
+                self.ended |= error.kind() == io::ErrorKind::UnexpectedEof;
+                return Err(error);
+            }
+            self.count += 1;
             for (index, byte) in self.bytes.iter_mut().enumerate() {
                 let y = index / (WIDTH / (BLOCK * 8)) * BLOCK;
                 let x = index % (WIDTH / (BLOCK * 8)) * BLOCK * 8;

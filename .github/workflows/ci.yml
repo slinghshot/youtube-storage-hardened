@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: 1.95.0
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo "+$RUST_VERSION" fmt --check
+
+      - name: Clippy
+        shell: bash
+        run: cargo "+$RUST_VERSION" clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        shell: bash
+        run: cargo "+$RUST_VERSION" test --locked
+
+  end-to-end:
+    name: End-to-end (Linux, FFmpeg)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Streaming test (65 MiB)
+        run: cargo "+$RUST_VERSION" test --release --locked -- --ignored
+
+      - name: Build static Linux binary
+        run: cargo "+$RUST_VERSION" build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: End-to-end checks
+        run: scripts/e2e.sh target/x86_64-unknown-linux-musl/release/youtube-storage
+
+      - name: Runs on older distributions
+        run: |
+          for image in debian:11 debian:12; do
+            docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release:/b:ro" "$image" \
+              /b/youtube-storage --version
+          done

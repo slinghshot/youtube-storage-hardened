@@ -1,26 +1,108 @@
-use crate::{constants::*, Result};
+use crate::{
+    constants::*,
+    process::{Limits, Outcome, Watchdog, CANCELLED},
+    Result,
+};
 use std::{
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
+/// Longest FFmpeg may go without accepting a frame (key derivation runs in this window too).
+const STALL: Duration = Duration::from_secs(300);
+/// Longest FFmpeg may take to flush and exit after the last frame.
+const EXIT_GRACE: Duration = Duration::from_secs(300);
+/// FFmpeg demuxers accepted for the soundtrack (mov covers M4A).
+const AUDIO_FORMATS: &str = "wav,mp3,flac,mov,aac,ogg";
+/// The soundtrack must decode at least this much 8 kHz mono audio (0.1 s).
+const MIN_AUDIO_BYTES: usize = 800;
+
+/// The video path: the given destination, or `<source name>.mp4` in the current folder.
+pub fn output_path(file: &Path, destination: Option<&Path>) -> Result<PathBuf> {
+    if let Some(destination) = destination {
+        return Ok(destination.to_owned());
+    }
+    let canonical = file
+        .canonicalize()
+        .map_err(|error| format!("Cannot open {file:?}: {error}"))?;
+    let mut name = canonical.file_stem().ok_or("Missing filename")?.to_owned();
+    name.push(".mp4");
+    Ok(PathBuf::from(name))
+}
+
+pub fn check_soundtrack(audio: &Path) -> Result<()> {
+    match audio.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(format!("The soundtrack {audio:?} must be a local regular file").into()),
+        Err(error) => Err(format!("Cannot open the soundtrack {audio:?}: {error}").into()),
+    }
+}
+
+/// Decode up to one second of the soundtrack. A file that yields almost no audio would
+/// make the looping encoder spin forever, so it is rejected before any work starts.
+pub fn probe_soundtrack(audio: &Path) -> Result<()> {
+    check_soundtrack(audio)?;
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            AUDIO_FORMATS,
+            "-i",
+        ])
+        .arg(audio.canonicalize()?)
+        .args([
+            "-map", "0:a:0", "-t", "1", "-ac", "1", "-ar", "8000", "-f", "u8", "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().unwrap();
+    let limits = Limits {
+        total: Some(Duration::from_secs(10)),
+        stall: None,
+    };
+    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let mut samples = Vec::new();
+    let read = io::Read::read_to_end(&mut stdout, &mut samples);
+    drop(stdout);
+    match watchdog.finish(Duration::from_secs(5))? {
+        Outcome::Exited(status) if status.success() => {}
+        Outcome::Exited(_) => {
+            return Err(format!(
+                "Cannot read the soundtrack {audio:?} (see the FFmpeg message above). \
+                 Use a WAV, MP3, FLAC, M4A, AAC or Ogg file with an audio stream."
+            )
+            .into())
+        }
+        Outcome::Cancelled => return Err("Cancelled".into()),
+        _ => return Err(format!("Reading the soundtrack {audio:?} took too long").into()),
+    }
+    read?;
+    if samples.len() < MIN_AUDIO_BYTES {
+        return Err(format!(
+            "The soundtrack {audio:?} has less than 0.1 seconds of audio. Choose a longer \
+             file or omit --audio."
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Encode the payload into a new video at `output`. It is never overwritten.
 pub fn encode(
-    file: &Path,
-    destination: Option<&Path>,
+    output: &Path,
     audio: Option<&Path>,
     fps: u32,
     size: u64,
     write_payload: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let total = size.checked_add(12).ok_or("Video payload too large")?;
-    let canonical = file.canonicalize()?;
-    let mut stem = canonical.file_stem().ok_or("Missing filename")?.to_owned();
-    stem.push(".mp4");
-    let output = destination.unwrap_or(Path::new(&stem));
-    if output.try_exists()? {
-        return Err("Output video already exists".into());
-    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -46,16 +128,14 @@ pub fn encode(
         "pipe:0",
     ]);
     if let Some(audio) = audio {
-        if !audio.symlink_metadata()?.is_file() {
-            return Err("Soundtrack must be a local regular file".into());
-        }
+        check_soundtrack(audio)?;
         let duration = total.div_ceil(FRAME_BYTES as u64) as f64 / f64::from(fps);
         ffmpeg
             .args([
                 "-protocol_whitelist",
                 "file",
                 "-format_whitelist",
-                "wav,mp3,flac,mov,aac,ogg",
+                AUDIO_FORMATS,
                 "-stream_loop",
                 "-1",
                 "-i",
@@ -89,8 +169,15 @@ pub fn encode(
         .arg(temp.path().canonicalize()?)
         .stdin(Stdio::piped())
         .spawn()?;
+    let stdin = child.stdin.take().unwrap();
+    let limits = Limits {
+        total: None,
+        stall: Some(STALL),
+    };
+    let watchdog = Watchdog::start(child, limits, &CANCELLED);
     let mut frames = FrameWriter {
-        output: child.stdin.take().unwrap(),
+        output: stdin,
+        watchdog: &watchdog,
         pixels: vec![0; WIDTH * HEIGHT],
         bytes: [0; FRAME_BYTES],
         used: 0,
@@ -105,28 +192,57 @@ pub fn encode(
         }
         Ok(())
     })();
+    // Closing stdin tells FFmpeg the video is complete.
     drop(frames);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    if !status.success() {
-        return Err("FFmpeg encoding failed".into());
+    let pipe_closed = result.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+    });
+    let outcome = if result.is_ok() {
+        watchdog.finish(EXIT_GRACE)?
+    } else if pipe_closed {
+        // FFmpeg stopped reading; its exit status (and stderr above) explain why.
+        watchdog.finish(Duration::from_secs(10))?
+    } else {
+        watchdog.abort()?
+    };
+    match (result, outcome) {
+        (_, Outcome::Cancelled) => return Err("Cancelled".into()),
+        (_, Outcome::Stalled) => {
+            return Err(format!(
+                "FFmpeg stopped accepting video frames for {} seconds",
+                STALL.as_secs()
+            )
+            .into())
+        }
+        (_, Outcome::Exited(status)) if !status.success() => {
+            return Err(format!("FFmpeg encoding failed ({status})").into())
+        }
+        (Err(error), _) => return Err(error),
+        (Ok(()), Outcome::Exited(_)) => {}
+        (Ok(()), _) => {
+            return Err(format!(
+                "FFmpeg did not finish within {} seconds after the last frame",
+                EXIT_GRACE.as_secs()
+            )
+            .into())
+        }
     }
     temp.persist_noclobber(output)?;
     println!("Created {}", output.display());
     Ok(())
 }
 
-struct FrameWriter<W> {
+struct FrameWriter<'a, W> {
     output: W,
+    watchdog: &'a Watchdog,
     pixels: Vec<u8>,
     bytes: [u8; FRAME_BYTES],
     used: usize,
 }
 
-impl<W: Write> FrameWriter<W> {
+impl<W: Write> FrameWriter<'_, W> {
     fn write_frame(&mut self) -> io::Result<()> {
         for (y, rows) in self.pixels.chunks_exact_mut(WIDTH * BLOCK).enumerate() {
             let (row, rest) = rows.split_at_mut(WIDTH);
@@ -139,11 +255,13 @@ impl<W: Write> FrameWriter<W> {
                 other.copy_from_slice(row);
             }
         }
-        self.output.write_all(&self.pixels)
+        self.output.write_all(&self.pixels)?;
+        self.watchdog.progress();
+        Ok(())
     }
 }
 
-impl<W: Write> Write for FrameWriter<W> {
+impl<W: Write> Write for FrameWriter<'_, W> {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         let count = input.len().min(FRAME_BYTES - self.used);
         self.bytes[self.used..self.used + count].copy_from_slice(&input[..count]);
