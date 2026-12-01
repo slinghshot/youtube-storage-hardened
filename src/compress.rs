@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -15,22 +15,36 @@ const STALL: Duration = Duration::from_secs(300);
 /// Longest FFmpeg may take to flush and exit after the last frame.
 const EXIT_GRACE: Duration = Duration::from_secs(300);
 
+/// The video path: the given destination, or `<source name>.mp4` in the current folder.
+pub fn output_path(file: &Path, destination: Option<&Path>) -> Result<PathBuf> {
+    if let Some(destination) = destination {
+        return Ok(destination.to_owned());
+    }
+    let canonical = file
+        .canonicalize()
+        .map_err(|error| format!("Cannot open {file:?}: {error}"))?;
+    let mut name = canonical.file_stem().ok_or("Missing filename")?.to_owned();
+    name.push(".mp4");
+    Ok(PathBuf::from(name))
+}
+
+pub fn check_soundtrack(audio: &Path) -> Result<()> {
+    match audio.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(format!("The soundtrack {audio:?} must be a local regular file").into()),
+        Err(error) => Err(format!("Cannot open the soundtrack {audio:?}: {error}").into()),
+    }
+}
+
+/// Encode the payload into a new video at `output`. It is never overwritten.
 pub fn encode(
-    file: &Path,
-    destination: Option<&Path>,
+    output: &Path,
     audio: Option<&Path>,
     fps: u32,
     size: u64,
     write_payload: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let total = size.checked_add(12).ok_or("Video payload too large")?;
-    let canonical = file.canonicalize()?;
-    let mut stem = canonical.file_stem().ok_or("Missing filename")?.to_owned();
-    stem.push(".mp4");
-    let output = destination.unwrap_or(Path::new(&stem));
-    if output.try_exists()? {
-        return Err("Output video already exists".into());
-    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -56,9 +70,7 @@ pub fn encode(
         "pipe:0",
     ]);
     if let Some(audio) = audio {
-        if !audio.symlink_metadata()?.is_file() {
-            return Err("Soundtrack must be a local regular file".into());
-        }
+        check_soundtrack(audio)?;
         let duration = total.div_ceil(FRAME_BYTES as u64) as f64 / f64::from(fps);
         ffmpeg
             .args([

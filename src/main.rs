@@ -8,7 +8,7 @@ mod zip_utils;
 use clap::{Parser, Subcommand};
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -101,6 +101,11 @@ fn run() -> Result<()> {
             audio,
             output,
         } => {
+            let output = compress::output_path(&file, output.as_deref())?;
+            check_new_path(&output, "output video")?;
+            if let Some(audio) = &audio {
+                compress::check_soundtrack(audio)?;
+            }
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
@@ -108,8 +113,7 @@ fn run() -> Result<()> {
             let zip = zip_utils::create_zip(&file)?;
             let size = zip.metadata()?.len();
             compress::encode(
-                &file,
-                output.as_deref(),
+                &output,
                 audio.as_deref(),
                 fps,
                 encryption::encrypted_size(size)?,
@@ -124,6 +128,7 @@ fn run() -> Result<()> {
             max_restore_bytes,
             decode_timeout_secs,
         } => {
+            check_new_path(&output, "restore folder")?;
             let mut zip = tempfile::tempfile()?;
             let authenticated = decompress::decode(&file, decode_timeout_secs, |size, input| {
                 let mut magic = [0; 8];
@@ -170,6 +175,27 @@ fn run() -> Result<()> {
     }
 }
 
+/// Fail before any slow work if `path` exists (even as a dangling link) or its folder doesn't.
+fn check_new_path(path: &Path, what: &str) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(_) => {
+            return Err(format!("The {what} {path:?} already exists. Choose a new name.").into())
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("Cannot check the {what} {path:?}: {error}").into())
+        }
+        Err(_) => {}
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!("The folder {parent:?} for the {what} does not exist").into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq)]
 enum Format {
     V2,
@@ -211,6 +237,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_paths_must_not_exist_and_need_a_folder() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let existing = temp.path().join("existing.mp4");
+        std::fs::write(&existing, b"")?;
+        assert!(check_new_path(&existing, "output video")
+            .unwrap_err()
+            .to_string()
+            .contains("already exists"));
+        let orphan = temp.path().join("missing").join("out");
+        assert!(check_new_path(&orphan, "restore folder")
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist"));
+        #[cfg(unix)]
+        {
+            let dangling = temp.path().join("dangling");
+            std::os::unix::fs::symlink(temp.path().join("nowhere"), &dangling)?;
+            assert!(check_new_path(&dangling, "output video").is_err());
+        }
+        check_new_path(&temp.path().join("new.mp4"), "output video")
+    }
 
     #[test]
     fn classifies_backup_formats() {
