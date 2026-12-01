@@ -80,7 +80,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify youtube-storage-linux-x64 --repo slinghshot/youtube-storage-hardened
 ```
 
-The Linux binary is statically linked and runs on any x86-64 distribution.
+Releases provide x86-64 binaries for Linux and Windows. The Linux binary is statically linked and runs on any x86-64 distribution.
 
 ## Disclaimer
 

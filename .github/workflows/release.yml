@@ -23,12 +23,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            name: youtube-storage-macos-x64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            name: youtube-storage-macos-arm64
           # Static musl build: runs on any x86-64 Linux, whatever its glibc version.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
@@ -46,9 +40,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal --target ${{ matrix.target }}
 
-      # Tests never run on macOS; the macOS jobs only build.
       - name: Test
-        if: runner.os != 'macOS'
         run: cargo +1.95.0 test --locked
 
       - name: Build
