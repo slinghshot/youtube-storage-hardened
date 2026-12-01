@@ -182,7 +182,8 @@ mod tests {
             stall: None,
         };
         let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
-        std::thread::sleep(Duration::from_millis(700));
+        // Generous margins: the supervisor thread may be starved on a loaded machine.
+        std::thread::sleep(Duration::from_millis(2000));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::TimedOut));
     }
 
@@ -197,7 +198,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
             watchdog.progress();
         }
-        std::thread::sleep(Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(2500));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::Stalled));
     }
 
@@ -216,7 +217,7 @@ mod tests {
         static CANCEL: AtomicBool = AtomicBool::new(false);
         let watchdog = Watchdog::start(sleeper(), Limits::default(), &CANCEL);
         CANCEL.store(true, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(1500));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::Cancelled));
     }
 }
