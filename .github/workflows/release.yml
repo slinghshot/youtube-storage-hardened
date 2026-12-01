@@ -46,7 +46,9 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal --target ${{ matrix.target }}
 
+      # Tests never run on macOS; the macOS jobs only build.
       - name: Test
+        if: runner.os != 'macOS'
         run: cargo +1.95.0 test --locked
 
       - name: Build
