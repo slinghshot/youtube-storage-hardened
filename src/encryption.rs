@@ -15,11 +15,16 @@ const TAG_SIZE: usize = 16;
 const CHUNK_SIZE: u64 = 1 << 20;
 const HEADER_SIZE: u64 = MAGIC.len() as u64 + SALT_SIZE as u64;
 
-fn cipher(password: &str, salt: &[u8]) -> Result<Aes256Gcm> {
+fn derive_key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     let mut key = Zeroizing::new([0u8; 32]);
     Argon2::default()
         .hash_password_into(password.as_bytes(), salt, &mut *key)
         .map_err(|error| format!("Key derivation failed: {error}"))?;
+    Ok(key)
+}
+
+fn cipher(password: &str, salt: &[u8]) -> Result<Aes256Gcm> {
+    let key = derive_key(password, salt)?;
     Aes256Gcm::new_from_slice(&*key).map_err(|_| "Invalid encryption key".into())
 }
 
@@ -45,18 +50,23 @@ pub fn encrypted_size(zip_size: u64) -> Result<u64> {
         .ok_or_else(|| "Archive is too large for the video header".into())
 }
 
-pub fn encrypt(
+pub fn encrypt(zip: impl Read, zip_size: u64, password: &str, output: impl Write) -> Result<()> {
+    let mut salt = [0; SALT_SIZE];
+    OsRng.try_fill_bytes(&mut salt)?;
+    encrypt_with_salt(zip, zip_size, password, &salt, output)
+}
+
+fn encrypt_with_salt(
     mut zip: impl Read,
     zip_size: u64,
     password: &str,
+    salt: &[u8; SALT_SIZE],
     mut output: impl Write,
 ) -> Result<()> {
     let aad = associated_data(encrypted_size(zip_size)?);
-    let mut salt = [0; SALT_SIZE];
-    OsRng.try_fill_bytes(&mut salt)?;
-    let cipher = cipher(password, &salt)?;
+    let cipher = cipher(password, salt)?;
     output.write_all(MAGIC)?;
-    output.write_all(&salt)?;
+    output.write_all(salt)?;
     let mut buffer = Zeroizing::new(vec![0; CHUNK_SIZE as usize]);
     let mut remaining = zip_size;
     for index in 0..zip_size.div_ceil(CHUNK_SIZE).max(1) {
@@ -125,6 +135,65 @@ pub fn decrypt_v1(data: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    // These vectors were generated with the argon2 0.5.3 defaults (Argon2id v0x13,
+    // m=19456, t=2, p=1). Any change to key derivation or the record layout makes
+    // existing backups unreadable, so these must never be regenerated.
+    const KAT_SALT: [u8; SALT_SIZE] = *b"ytstore-kat-salt";
+    const KAT_KEY: &str = "6782caedde932b6a38dbaea8084f0279e7bfd756533affadbdc3392e8229c6f0";
+    const V2_VECTOR: &str =
+        "595453544f524532797473746f72652d6b61742d73616c74cd8506866e633ec9f389b2903ae6c8e486e993da29ca15b54e978537c9c8b088d4c2e6740d52aa";
+    const V1_VECTOR: &str =
+        "797473746f72652d6b61742d73616c74797473746f7265312d6e6365128edffa99e09c55736fa03a89062d40b64a4fd54c97fd0fb3a5069853ac61bc786c5d73d6d67e";
+
+    #[test]
+    fn key_derivation_matches_known_answer() -> Result<()> {
+        assert_eq!(hex(&*derive_key("correct horse", &KAT_SALT)?), KAT_KEY);
+        Ok(())
+    }
+
+    #[test]
+    fn version_2_golden_vector() -> Result<()> {
+        let plaintext = b"golden YTSTORE2 payload";
+        let mut ciphertext = Vec::new();
+        encrypt_with_salt(
+            &plaintext[..],
+            plaintext.len() as u64,
+            "correct horse",
+            &KAT_SALT,
+            &mut ciphertext,
+        )?;
+        assert_eq!(hex(&ciphertext), V2_VECTOR);
+        let mut recovered = Vec::new();
+        decrypt(
+            &ciphertext[MAGIC.len()..],
+            ciphertext.len() as u64,
+            "correct horse",
+            &mut recovered,
+        )?;
+        assert_eq!(recovered, plaintext);
+        Ok(())
+    }
+
+    #[test]
+    fn version_1_golden_vector() -> Result<()> {
+        // YTSTORE1 body: salt || 12-byte nonce || AES-256-GCM ciphertext and tag, no AAD.
+        let nonce = *b"ytstore1-nce";
+        let ciphertext = cipher("correct horse", &KAT_SALT)?
+            .encrypt(Nonce::from_slice(&nonce), &b"golden YTSTORE1 payload"[..])
+            .map_err(|_| "Encryption failed")?;
+        let body = [&KAT_SALT[..], &nonce, &ciphertext].concat();
+        assert_eq!(hex(&body), V1_VECTOR);
+        assert_eq!(
+            &*decrypt_v1(&body, "correct horse")?,
+            b"golden YTSTORE1 payload"
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "65 MiB streaming regression, run with --release -- --ignored"]
