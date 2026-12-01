@@ -2,6 +2,7 @@ mod compress;
 mod constants;
 mod decompress;
 mod encryption;
+mod process;
 mod zip_utils;
 
 use clap::{Parser, Subcommand};
