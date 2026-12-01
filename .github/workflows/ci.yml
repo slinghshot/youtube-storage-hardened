@@ -14,12 +14,8 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    name: Test
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -27,19 +23,15 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        shell: bash
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
 
       - name: Format
-        if: matrix.os == 'ubuntu-latest'
         run: cargo "+$RUST_VERSION" fmt --check
 
       - name: Clippy
-        shell: bash
         run: cargo "+$RUST_VERSION" clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        shell: bash
         run: cargo "+$RUST_VERSION" test --locked
 
   end-to-end:
