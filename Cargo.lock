@@ -963,8 +963,10 @@ dependencies = [
  "ctrlc",
  "rand",
  "rpassword",
+ "rustix",
  "tempfile",
  "walkdir",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]

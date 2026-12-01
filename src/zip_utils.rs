@@ -1,6 +1,6 @@
 use crate::{
     process::{Busy, CancelReader, CANCELLED},
-    Result,
+    space, Result,
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
@@ -143,7 +143,7 @@ pub fn scan(input: &Path, max_entries: usize) -> Result<Scan> {
     Ok(scan)
 }
 
-pub fn create_zip(input: &Path, max_entries: usize) -> Result<File> {
+pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<File> {
     let Source {
         meta,
         absolute,
@@ -153,7 +153,7 @@ pub fn create_zip(input: &Path, max_entries: usize) -> Result<File> {
         if meta.is_dir() { &absolute } else { &parent },
         ambient_authority(),
     )?;
-    let mut writer = ZipWriter::new(tempfile::tempfile()?);
+    let mut writer = ZipWriter::new(tempfile::tempfile_in(temp_dir)?);
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o600);
@@ -217,6 +217,15 @@ pub fn restore(
     if archive.len() > max_entries {
         return Err(too_many(archive.len()));
     }
+    let expanded = archive
+        .decompressed_size()
+        .map_or(0, |size| u64::try_from(size).unwrap_or(u64::MAX))
+        .min(max_bytes);
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    space::require(parent, expanded, "the restored files")?;
     #[cfg(unix)]
     let builder = {
         use std::os::unix::fs::DirBuilderExt;
@@ -398,7 +407,7 @@ mod tests {
         let source = temp.path().join("source");
         fs::create_dir(&source)?;
         fs::write(source.join("notes"), b"test")?;
-        let archive = create_zip(&source, MAX_ENTRIES)?;
+        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
         let limited = temp.path().join("limited");
         assert!(restore(archive.try_clone()?, &limited, None, 3, false, MAX_ENTRIES).is_err());
         assert!(!limited.exists());
@@ -422,7 +431,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         fs::write(temp.path().join("real"), b"test")?;
         std::os::unix::fs::symlink("real", temp.path().join("alias"))?;
-        assert!(create_zip(temp.path(), MAX_ENTRIES).is_err());
+        assert!(create_zip(temp.path(), MAX_ENTRIES, &std::env::temp_dir()).is_err());
         Ok(())
     }
 
@@ -546,7 +555,7 @@ mod tests {
         assert_eq!((found.entries, found.bytes), (4, 8));
         let error = scan(&source, 3).unwrap_err().to_string();
         assert!(error.contains("more than 3 files and folders"), "{error}");
-        assert!(create_zip(&source, 3).is_err());
+        assert!(create_zip(&source, 3, &std::env::temp_dir()).is_err());
         Ok(())
     }
 
@@ -556,7 +565,9 @@ mod tests {
         let source = temp.path().join("source");
         fs::create_dir_all(source.join("deep"))?;
         fs::write(source.join("deep").join("aux.c"), b"x")?;
-        let error = create_zip(&source, MAX_ENTRIES).unwrap_err().to_string();
+        let error = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("aux.c") && error.contains("reserved device name"),
             "{error}"

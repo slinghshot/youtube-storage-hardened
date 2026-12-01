@@ -3,6 +3,7 @@ mod constants;
 mod decompress;
 mod encryption;
 mod process;
+mod space;
 mod zip_utils;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -40,6 +41,9 @@ enum Commands {
         /// Destination MP4 file
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Folder for the temporary plaintext archive (default: the system temporary folder)
+        #[arg(long)]
+        temp_dir: Option<PathBuf>,
         /// Frames per second (at most 60, since platforms drop frames above that)
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
         fps: u32,
@@ -50,6 +54,9 @@ enum Commands {
         file: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Folder for the temporary plaintext archive (default: the system temporary folder)
+        #[arg(long)]
+        temp_dir: Option<PathBuf>,
         /// Maximum bytes to extract (legacy default: 256 MiB)
         #[arg(long)]
         max_restore_bytes: Option<u64>,
@@ -146,18 +153,25 @@ fn run() -> Result<()> {
             fps,
             audio,
             output,
+            temp_dir,
         } => {
             let output = compress::output_path(&file, output.as_deref())?;
             check_new_path(&output, "output video")?;
+            let temp_dir = temp_folder(temp_dir)?;
             if let Some(audio) = &audio {
                 compress::probe_soundtrack(audio)?;
             }
-            zip_utils::scan(&file, constants::MAX_ENTRIES)?;
+            let scan = zip_utils::scan(&file, constants::MAX_ENTRIES)?;
+            check_temp_outside(&temp_dir, &file)?;
+            // Deflate barely grows incompressible data; allow 1% plus per-entry headers.
+            let archive = scan.bytes + scan.bytes / 100 + scan.entries as u64 * 512 + (1 << 20);
+            space::require(&temp_dir, archive, "the temporary archive")?;
+            space::require(parent_of(&output), scan.bytes, "the video")?;
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
             }
-            let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES)?;
+            let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir)?;
             let size = zip.metadata()?.len();
             compress::encode(
                 &output,
@@ -175,13 +189,17 @@ fn run() -> Result<()> {
             max_restore_bytes,
             max_entries,
             decode_timeout_secs,
+            temp_dir,
         } => {
             check_new_path(&output, "restore folder")?;
-            let mut zip = tempfile::tempfile()?;
+            let temp_dir = temp_folder(temp_dir)?;
+            let mut zip = tempfile::tempfile_in(&temp_dir)?;
             let authenticated = decompress::decode(&file, decode_timeout_secs, |size, input| {
                 let mut magic = [0; 8];
                 input.read_exact(&mut magic)?;
-                match classify(&magic, legacy)? {
+                let format = classify(&magic, legacy)?;
+                space::require(&temp_dir, size, "the temporary archive")?;
+                match format {
                     Format::V2 => {
                         let secret = password("Backup passphrase: ", piped)?;
                         let candidates = v2_candidates(&secret);
@@ -271,6 +289,35 @@ fn python_command() -> Result<std::process::Command> {
         }
     }
     Err("Could not find Python. Install Python 3 with Tk from python.org.".into())
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// The folder for the plaintext temporary archive: `--temp-dir`, else the system default
+/// (which honours TMPDIR on Unix and TEMP on Windows).
+fn temp_folder(choice: Option<PathBuf>) -> Result<PathBuf> {
+    let folder = choice.unwrap_or_else(std::env::temp_dir);
+    if !folder.is_dir() {
+        return Err(format!("The temporary folder {folder:?} does not exist").into());
+    }
+    Ok(folder)
+}
+
+/// Some platforms keep open temporary files visible, so the archive could contain itself.
+fn check_temp_outside(temp_dir: &Path, source: &Path) -> Result<()> {
+    let (temp, source) = (temp_dir.canonicalize()?, source.canonicalize()?);
+    if source.is_dir() && temp.starts_with(&source) {
+        return Err(format!(
+            "The temporary folder {temp:?} is inside the folder being backed up. Use \
+             --temp-dir to choose another one."
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Fail before any slow work if `path` exists (even as a dangling link) or its folder doesn't.
@@ -374,6 +421,18 @@ mod tests {
             trim_line_ending(&mut value);
             assert_eq!(value, expected);
         }
+    }
+
+    #[test]
+    fn temporary_folder_must_be_outside_the_source() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(source.join("tmp"))?;
+        assert!(check_temp_outside(&source.join("tmp"), &source).is_err());
+        assert!(check_temp_outside(&source, &source).is_err());
+        check_temp_outside(temp.path(), &source)?;
+        assert!(temp_folder(Some(temp.path().join("missing"))).is_err());
+        Ok(())
     }
 
     #[test]
