@@ -13,6 +13,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(not(unix))]
+compile_error!("youtube-storage supports Linux only.");
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Back up a file or folder as encrypted black-and-white video frames, and restore it.
@@ -151,7 +154,7 @@ fn run() -> Result<()> {
     };
     match command {
         Commands::Gui => {
-            let status = python_command()?
+            let status = std::process::Command::new("python3")
                 .args(["-I", "-c", include_str!("gui.py")])
                 .arg(std::env::current_exe()?)
                 .status()
@@ -280,40 +283,10 @@ fn run() -> Result<()> {
 }
 
 fn display_available() -> bool {
-    cfg!(any(windows, target_os = "macos"))
+    cfg!(target_os = "macos")
         || ["DISPLAY", "WAYLAND_DISPLAY"]
             .iter()
             .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
-/// The Python interpreter for the GUI.
-#[cfg(not(windows))]
-fn python_command() -> Result<std::process::Command> {
-    Ok(std::process::Command::new("python3"))
-}
-
-/// The Python interpreter for the GUI. Windows would also search the executable's own
-/// folder (often Downloads), so PATH is searched here without it. The python.org
-/// installer doesn't add python to PATH by default, but its `pyw` launcher is.
-#[cfg(windows)]
-fn python_command() -> Result<std::process::Command> {
-    let own = std::env::current_exe()?
-        .parent()
-        .and_then(|dir| dir.canonicalize().ok());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for (program, args) in [("pythonw.exe", &[][..]), ("pyw.exe", &["-3"][..])] {
-        let found = std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .filter(|dir| own.is_none() || dir.canonicalize().ok() != own)
-            .map(|dir| dir.join(program))
-            .find(|candidate| candidate.is_file());
-        if let Some(found) = found {
-            let mut command = std::process::Command::new(found);
-            command.args(args);
-            return Ok(command);
-        }
-    }
-    Err("Could not find Python. Install Python 3 with Tk from python.org.".into())
 }
 
 fn parent_of(path: &Path) -> &Path {
@@ -323,7 +296,7 @@ fn parent_of(path: &Path) -> &Path {
 }
 
 /// The folder for the plaintext temporary archive: `--temp-dir`, else the system default
-/// (which honours TMPDIR on Unix and TEMP on Windows).
+/// (TMPDIR, or /tmp).
 fn temp_folder(choice: Option<PathBuf>) -> Result<PathBuf> {
     let folder = choice.unwrap_or_else(std::env::temp_dir);
     if !folder.is_dir() {
@@ -424,12 +397,9 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("does not exist"));
-        #[cfg(unix)]
-        {
-            let dangling = temp.path().join("dangling");
-            std::os::unix::fs::symlink(temp.path().join("nowhere"), &dangling)?;
-            assert!(check_new_path(&dangling, "output video").is_err());
-        }
+        let dangling = temp.path().join("dangling");
+        std::os::unix::fs::symlink(temp.path().join("nowhere"), &dangling)?;
+        assert!(check_new_path(&dangling, "output video").is_err());
         check_new_path(&temp.path().join("new.mp4"), "output video")
     }
 

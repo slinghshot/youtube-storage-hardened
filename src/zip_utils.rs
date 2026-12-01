@@ -6,6 +6,7 @@ use cap_std::{ambient_authority, fs::Dir};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
@@ -87,7 +88,7 @@ fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
         .strip_prefix(parent)?
         .to_str()
         .ok_or_else(|| format!("Cannot back up {path:?}: the name is not valid UTF-8"))?
-        .replace(std::path::MAIN_SEPARATOR, "/");
+        .to_owned();
     portable_name(&name).map_err(|reason| {
         format!(
             "Cannot back up {path:?}: {reason}. Backups must restore on Windows, macOS \
@@ -226,16 +227,8 @@ pub fn restore(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     space::require(parent, expanded, "the restored files")?;
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-    };
-    #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
-    builder
+    fs::DirBuilder::new()
+        .mode(0o700)
         .create(output)
         .map_err(|error| format!("Cannot create the restore folder {output:?}: {error}"))?;
     // Own only the newly created directory. Roll it back on any extraction error.
@@ -273,9 +266,6 @@ fn legacy_path(name: &str) -> std::result::Result<PathBuf, &'static str> {
             ".." => return Err("leaves its folder with .."),
             _ if leading && drive => {}
             _ => {
-                if cfg!(windows) {
-                    check_component(part)?;
-                }
                 let mut components = Path::new(part).components();
                 if !matches!(
                     (components.next(), components.next()),
@@ -359,12 +349,7 @@ fn extract_entries(
         let parent = path.parent().ok_or("Invalid ZIP entry")?;
         fs::create_dir_all(parent).map_err(|error| format!("Cannot create {parent:?}: {error}"))?;
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        options.write(true).create_new(true).mode(0o600);
         if entry.size() > remaining {
             return Err("Expanded backup exceeds limit".into());
         }
@@ -425,7 +410,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn refuses_links_in_backup() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -495,9 +479,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
-    fn legacy_restore_keeps_unix_only_names_on_unix() -> Result<()> {
+    fn legacy_restore_keeps_names_that_linux_allows() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let out = temp.path().join("out");
         restore(
