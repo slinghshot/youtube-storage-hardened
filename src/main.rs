@@ -127,32 +127,33 @@ fn run() -> Result<()> {
             let authenticated = decompress::decode(&file, decode_timeout_secs, |size, input| {
                 let mut magic = [0; 8];
                 input.read_exact(&mut magic)?;
-                if &magic == encryption::MAGIC {
-                    let secret = password("Backup passphrase: ", piped)?;
-                    encryption::decrypt(input, size, &[&secret], &mut zip)?;
-                    return Ok(true);
-                }
-                if &magic == encryption::V1_MAGIC {
-                    if size > constants::LEGACY_MAX_PAYLOAD as u64 {
-                        return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+                match classify(&magic, legacy)? {
+                    Format::V2 => {
+                        let secret = password("Backup passphrase: ", piped)?;
+                        encryption::decrypt(input, size, &[&secret], &mut zip)?;
+                        Ok(true)
                     }
-                    let secret = password("Backup passphrase: ", piped)?;
-                    let mut data = Vec::new();
-                    input.read_to_end(&mut data)?;
-                    zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
-                    return Ok(true);
+                    Format::V1 => {
+                        if size > constants::LEGACY_MAX_PAYLOAD as u64 {
+                            return Err("Version 1 encrypted payload exceeds 64 MiB".into());
+                        }
+                        let secret = password("Backup passphrase: ", piped)?;
+                        let mut data = Vec::new();
+                        input.read_to_end(&mut data)?;
+                        zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
+                        Ok(true)
+                    }
+                    Format::Legacy => {
+                        let limit =
+                            max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64);
+                        if size > limit {
+                            return Err("Legacy ZIP exceeds the restore byte limit".into());
+                        }
+                        zip.write_all(&magic)?;
+                        io::copy(input, &mut zip)?;
+                        Ok(false)
+                    }
                 }
-                if !legacy || !magic.starts_with(b"PK") {
-                    return Err(
-                        "Unknown or unauthenticated backup. Old backups require --legacy".into(),
-                    );
-                }
-                if size > max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64) {
-                    return Err("Legacy ZIP exceeds the restore byte limit".into());
-                }
-                zip.write_all(&magic)?;
-                io::copy(input, &mut zip)?;
-                Ok(false)
             })?;
             zip.seek(SeekFrom::Start(0))?;
             let secret = (!authenticated && old_password)
@@ -167,9 +168,61 @@ fn run() -> Result<()> {
         }
     }
 }
+
+#[derive(Debug, PartialEq)]
+enum Format {
+    V2,
+    V1,
+    Legacy,
+}
+
+/// Identify the payload from its first eight bytes.
+fn classify(magic: &[u8; 8], legacy: bool) -> Result<Format> {
+    if magic == encryption::MAGIC {
+        Ok(Format::V2)
+    } else if magic == encryption::V1_MAGIC {
+        Ok(Format::V1)
+    } else if !magic.starts_with(b"PK") {
+        Err(format!(
+            "Not a recognized backup, or the start of the video is too damaged to read \
+             (found \"{}\")",
+            magic.escape_ascii()
+        )
+        .into())
+    } else if legacy {
+        Ok(Format::Legacy)
+    } else {
+        Err(
+            "This is an unencrypted backup from version 0.2 or earlier. Restore it with \
+             --legacy into a new folder. Its contents are not authenticated."
+                .into(),
+        )
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("Error: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_backup_formats() {
+        assert_eq!(classify(b"YTSTORE2", false).unwrap(), Format::V2);
+        assert_eq!(classify(b"YTSTORE1", false).unwrap(), Format::V1);
+        assert_eq!(
+            classify(b"PK\x03\x04\0\0\0\0", true).unwrap(),
+            Format::Legacy
+        );
+        let legacy = classify(b"PK\x03\x04\0\0\0\0", false).unwrap_err();
+        assert!(legacy.to_string().contains("--legacy"));
+        let damaged = classify(b"YTSTORE\xb2", true).unwrap_err();
+        assert!(damaged.to_string().contains("too damaged"), "{damaged}");
+        assert!(!damaged.to_string().contains("--legacy"));
     }
 }
