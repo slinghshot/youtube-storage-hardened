@@ -170,7 +170,13 @@ fn run() -> Result<()> {
             } else {
                 constants::LEGACY_MAX_EXPANDED
             });
-            zip_utils::restore(zip, &output, secret.as_ref().map(|p| p.as_str()), limit)
+            zip_utils::restore(
+                zip,
+                &output,
+                secret.as_ref().map(|p| p.as_str()),
+                limit,
+                !authenticated,
+            )
         }
     }
 }
