@@ -23,13 +23,91 @@
   <header>
     <h1>YouTube Storage</h1>
     <nav aria-label="Sections">
-      <button type="button" data-tab="settings" aria-current="page">Settings</button>
+      <button type="button" data-tab="backup">Create backup</button>
+      <button type="button" data-tab="restore">Restore</button>
+      <button type="button" data-tab="jobs">Jobs <span id="jobs-badge" class="badge" hidden></span></button>
+      <button type="button" data-tab="settings">Settings</button>
     </nav>
     <button type="button" id="logout" class="quiet">Log out</button>
   </header>
 
   <main>
-    <section id="tab-settings" class="tab narrow">
+    <section id="tab-backup" class="tab narrow" hidden>
+      <h2>Create a backup video</h2>
+      <form id="backup-form" class="card">
+        <span class="label">Files</span>
+        <div id="drop" class="drop" tabindex="0">
+          <p>Drop files or a folder here, or</p>
+          <div class="row">
+            <label class="button quiet" for="pick-files">Choose files…</label>
+            <input type="file" id="pick-files" multiple class="visually-hidden">
+            <label class="button quiet" for="pick-folder">Choose a folder…</label>
+            <input type="file" id="pick-folder" webkitdirectory class="visually-hidden">
+          </div>
+        </div>
+        <p id="chosen" class="note" aria-live="polite">Nothing chosen yet.</p>
+        <button type="button" id="clear-files" class="quiet" hidden>Clear</button>
+
+        <label for="video-size">Video size</label>
+        <select id="video-size">
+          <option value="2160p">4K (most robust)</option>
+          <option value="2160p dense">4K dense (4× the data, less margin)</option>
+          <option value="1080p">1080p</option>
+          <option value="720p">720p</option>
+        </select>
+        <label for="fps">Frames per second</label>
+        <select id="fps">
+          <option>30</option>
+          <option>25</option>
+          <option>24</option>
+        </select>
+
+        <label for="backup-passphrase">Passphrase</label>
+        <input type="password" id="backup-passphrase" autocomplete="new-password" required>
+        <label for="backup-confirm">Confirm passphrase</label>
+        <input type="password" id="backup-confirm" autocomplete="new-password" required>
+        <p class="note">Anyone who finds the video can try to guess the passphrase. Use at least 12 characters, for example several random words, and keep it in a password manager.</p>
+
+        <button type="submit" id="backup-start">Create backup</button>
+        <progress id="backup-progress" max="1" value="0" hidden></progress>
+        <p class="status" id="backup-status" role="status"></p>
+      </form>
+    </section>
+
+    <section id="tab-restore" class="tab narrow" hidden>
+      <h2>Restore a backup video</h2>
+      <form id="restore-form" class="card">
+        <label for="restore-video">Backup video</label>
+        <input type="file" id="restore-video" accept="video/*,.mp4,.mkv,.webm,.mov" required>
+        <p class="note">Download the best version of the video, for example with <code>yt-dlp -f 'bv*+ba/b'</code>.</p>
+        <label for="restore-passphrase">Passphrase</label>
+        <input type="password" id="restore-passphrase" autocomplete="current-password">
+        <details>
+          <summary>Advanced</summary>
+          <div class="card inner">
+            <label class="check"><input type="checkbox" id="restore-legacy"> Old unencrypted backup (version 0.2)</label>
+            <p class="note">Its contents aren't authenticated, and the uploaded video is readable on the server until the job ends.</p>
+            <label for="restore-zip-password">Old ZIP password (version 0.2 only)</label>
+            <input type="password" id="restore-zip-password" autocomplete="off">
+            <label for="restore-max-mb">Size limit (MB, optional)</label>
+            <input type="number" id="restore-max-mb" min="1" inputmode="numeric">
+            <label for="restore-max-entries">Files and folders limit (optional)</label>
+            <input type="number" id="restore-max-entries" min="1" inputmode="numeric">
+          </div>
+        </details>
+        <button type="submit" id="restore-start">Restore</button>
+        <progress id="restore-progress" max="1" value="0" hidden></progress>
+        <p class="status" id="restore-status" role="status"></p>
+      </form>
+    </section>
+
+    <section id="tab-jobs" class="tab" hidden>
+      <h2>Jobs</h2>
+      <p class="note" id="jobs-empty">No jobs yet. Backups stay here for a week, restores for a day.</p>
+      <ul id="jobs" class="jobs"></ul>
+    </section>
+
+    <section id="tab-settings" class="tab narrow" hidden>
       <h2>Change the login password</h2>
       <form id="password-form" class="card">
         <label for="password-current">Current password</label>
@@ -45,5 +123,27 @@
     </section>
   </main>
 </div>
+
+<template id="job-template">
+  <li class="job card">
+    <div class="job-head">
+      <strong class="job-name"></strong>
+      <span class="job-kind note"></span>
+      <span class="job-state pill"></span>
+    </div>
+    <p class="job-phase note"></p>
+    <progress class="job-progress" max="1" value="0"></progress>
+    <p class="job-error error"></p>
+    <details class="job-log">
+      <summary>Log</summary>
+      <pre></pre>
+    </details>
+    <div class="row">
+      <a class="button job-download" href="#" download>Download</a>
+      <button type="button" class="quiet job-cancel">Cancel</button>
+      <button type="button" class="quiet job-delete">Delete</button>
+    </div>
+  </li>
+</template>
 </body>
 </html>
