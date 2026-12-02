@@ -6,12 +6,45 @@ use cap_std::{ambient_authority, fs::Dir};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
-use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+use zip::{
+    extra_fields::ExtraField,
+    read::ZipFile,
+    write::{FullFileOptions, SimpleFileOptions},
+    ZipArchive, ZipWriter,
+};
+
+/// Entry options that keep the modification time and whether the owner may execute the
+/// file. Times outside 1970–2106 (the ZIP extended timestamp's range) are left out.
+fn entry_options(
+    base: SimpleFileOptions,
+    metadata: &fs::Metadata,
+) -> Result<FullFileOptions<'static, 'static>> {
+    let executable = metadata.is_file() && metadata.permissions().mode() & 0o100 != 0;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|age| u32::try_from(age.as_secs()).ok());
+    Ok(base
+        .unix_permissions(if executable { 0o700 } else { 0o600 })
+        .with_extended_timestamp(modified, None, None)?)
+}
+
+/// The modification time an entry recorded, if it has an extended timestamp.
+fn recorded_time<R: Read>(entry: &ZipFile<'_, R>) -> Option<SystemTime> {
+    entry.extra_data_fields().find_map(|field| match field {
+        ExtraField::ExtendedTimestamp(timestamp) => timestamp
+            .mod_time()
+            .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into())),
+        _ => None,
+    })
+}
 
 /// Why one path component can't be stored, if it can't. Any other name Linux allows is fine.
 fn check_component(part: &str) -> std::result::Result<(), &'static str> {
@@ -178,9 +211,7 @@ pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<F
         ambient_authority(),
     )?;
     let mut writer = ZipWriter::new(tempfile::tempfile_in(temp_dir)?);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o600);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut entries = 0;
     for item in WalkDir::new(&absolute).follow_root_links(false) {
         let entry = item?;
@@ -194,7 +225,7 @@ pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<F
         let name = entry_name(&entry, &parent)?;
         let path = entry.path();
         if entry.file_type().is_dir() {
-            writer.add_directory(name, options)?;
+            writer.add_directory(name, entry_options(options, &entry.metadata()?)?)?;
             continue;
         }
         let scoped = if meta.is_dir() {
@@ -204,11 +235,13 @@ pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<F
         };
         let file = root
             .open(scoped)
-            .map_err(|error| format!("Cannot read {path:?}: {error}"))?;
-        if !file.metadata()?.is_file() {
+            .map_err(|error| format!("Cannot read {path:?}: {error}"))?
+            .into_std();
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(format!("Cannot back up {path:?}: it is no longer a regular file").into());
         }
-        writer.start_file(name, options.large_file(true))?;
+        writer.start_file(name, entry_options(options.large_file(true), &metadata)?)?;
         io::copy(&mut &file, &mut writer)
             .map_err(|error| format!("Cannot read {path:?}: {error}"))?;
     }
@@ -330,6 +363,8 @@ fn extract_entries(
 ) -> Result<()> {
     let _busy = Busy::new();
     let mut skipped = Vec::new();
+    // Folder times are set after extraction, since adding files to a folder changes its time.
+    let mut folder_times = Vec::new();
     for i in 0..archive.len() {
         if CANCELLED.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
@@ -365,12 +400,20 @@ fn extract_entries(
         if entry.is_dir() {
             fs::create_dir_all(&path)
                 .map_err(|error| format!("Cannot create {path:?}: {error}"))?;
+            if let Some(time) = recorded_time(&entry) {
+                folder_times.push((path, time));
+            }
             continue;
         }
         let parent = path.parent().ok_or("Invalid ZIP entry")?;
         fs::create_dir_all(parent).map_err(|error| format!("Cannot create {parent:?}: {error}"))?;
+        // Only an authenticated backup may mark files executable.
+        let executable = !legacy && entry.unix_mode().is_some_and(|mode| mode & 0o100 != 0);
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
+        options
+            .write(true)
+            .create_new(true)
+            .mode(if executable { 0o700 } else { 0o600 });
         if entry.size() > remaining {
             return Err("Expanded backup exceeds limit".into());
         }
@@ -384,9 +427,19 @@ fn extract_entries(
         if copied != entry.size() {
             return Err(format!("Size mismatch in backup entry {name:?}").into());
         }
+        if let Some(time) = recorded_time(&entry) {
+            target
+                .set_modified(time)
+                .map_err(|error| format!("Cannot set the time of {path:?}: {error}"))?;
+        }
         remaining = remaining
             .checked_sub(copied)
             .ok_or("Expanded backup exceeds limit")?;
+    }
+    for (path, time) in folder_times {
+        File::open(&path)
+            .and_then(|folder| folder.set_modified(time))
+            .map_err(|error| format!("Cannot set the time of {path:?}: {error}"))?;
     }
     if !skipped.is_empty() {
         eprintln!(
@@ -428,6 +481,52 @@ mod tests {
         )?;
         assert_eq!(fs::read(out.join("source/notes"))?, b"test");
         assert!(restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_modification_times_and_the_executable_bit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("sub"))?;
+        fs::write(source.join("script.sh"), b"#!/bin/sh\n")?;
+        fs::set_permissions(source.join("script.sh"), fs::Permissions::from_mode(0o755))?;
+        fs::write(source.join("sub/notes.txt"), b"notes")?;
+        let times = [
+            ("script.sh", 1_600_000_000),
+            ("sub/notes.txt", 1_500_000_000),
+            ("sub", 1_400_000_000),
+        ];
+        for (path, secs) in times {
+            File::open(source.join(path))?.set_modified(UNIX_EPOCH + Duration::from_secs(secs))?;
+        }
+        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let out = temp.path().join("out");
+        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        let restored = out.join("source");
+        for (path, secs) in times {
+            let modified = fs::metadata(restored.join(path))?.modified()?;
+            assert_eq!(modified, UNIX_EPOCH + Duration::from_secs(secs), "{path}");
+        }
+        let mode = |path: &str| -> Result<u32> {
+            Ok(fs::metadata(restored.join(path))?.permissions().mode() & 0o777)
+        };
+        assert_eq!(mode("script.sh")?, 0o700);
+        assert_eq!(mode("sub/notes.txt")?, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_restores_ignore_the_executable_bit() -> Result<()> {
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.start_file("tool", SimpleFileOptions::default().unix_permissions(0o755))?;
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("out");
+        restore(writer.finish()?, &out, None, u64::MAX, true, MAX_ENTRIES)?;
+        assert_eq!(
+            fs::metadata(out.join("tool"))?.permissions().mode() & 0o777,
+            0o600
+        );
         Ok(())
     }
 
