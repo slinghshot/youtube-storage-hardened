@@ -25,7 +25,15 @@ Open `http://<this machine's name or IP address>:8765` and log in.
 - **Restore:** choose a downloaded backup video and enter its passphrase. **Advanced** has the options for version 0.2 backups. You get the restored file, or a ZIP of the restored folder.
 - **Jobs:** progress, **Cancel**, what error correction repaired, and downloads. Backup videos stay a week and restored files a day; the list survives restarts.
 
-The page needs FFmpeg on the server, and about 512 MiB of free memory per backup or restore. Folder uploads leave out empty folders, and browsers don't send the executable bit.
+The page needs FFmpeg on the server, and about 512 MiB of free memory per backup or restore. Restoring from a YouTube link also needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [Deno](https://deno.com) on the server. Folder uploads leave out empty folders, and browsers don't send the executable bit.
+
+### Start on boot
+
+```sh
+sudo scripts/install-web.sh path/to/youtube-storage
+```
+
+This installs the binary as `/usr/local/bin/youtube-storage`, creates a `youtube-storage` system user that owns `/var/lib/youtube-storage`, asks for the login password the first time, and starts a systemd service (`packaging/youtube-storage.service`) that comes back after every reboot. The service runs sandboxed: it can't read your home folder or change the system, and it has no special privileges. The script warns if FFmpeg or yt-dlp is missing or if swap isn't encrypted. Run it again to upgrade; the password and history stay. `journalctl -u youtube-storage` shows the service's log, which never contains file names.
 
 ### What is protected
 

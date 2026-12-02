@@ -10,6 +10,7 @@ mod auth;
 mod history;
 mod jobs;
 mod upload;
+mod youtube;
 
 use crate::{backup, compress, constants, ctx::CancelToken, encryption, space, Result};
 use auth::{Auth, ConfigFile, Refused};
@@ -279,6 +280,7 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
     // Uploaded videos of a previous run are no longer needed.
     for entry in fs::read_dir(&tmp)?.flatten() {
         let _ = fs::remove_file(entry.path());
+        let _ = fs::remove_dir_all(entry.path());
     }
     let app = App(Arc::new(Inner {
         auth: Auth::new(config_path, config),
@@ -793,8 +795,14 @@ async fn upload_video(State(app): State<App>, headers: HeaderMap, body: Body) ->
 
 #[derive(Deserialize)]
 struct RestoreRequest {
-    video: String,
+    /// An uploaded video, or else
+    #[serde(default)]
+    video: Option<String>,
+    /// a YouTube link to download it from.
+    #[serde(default)]
+    url: Option<String>,
     /// The uploaded video's file name, for the download.
+    #[serde(default)]
     name: String,
     passphrase: String,
     #[serde(default)]
@@ -808,6 +816,13 @@ struct RestoreRequest {
 }
 
 /// Start restoring an uploaded video.
+/// Where a restore's video comes from.
+enum Source {
+    Uploaded(PendingVideo),
+    YouTube(String),
+}
+
+/// Start restoring an uploaded video, or one downloaded from a YouTube link.
 async fn start_restore(State(app): State<App>, Json(request): Json<RestoreRequest>) -> Response {
     let passphrase = Zeroizing::new(request.passphrase);
     let zip_password = request.zip_password.map(Zeroizing::new);
@@ -817,18 +832,28 @@ async fn start_restore(State(app): State<App>, Json(request): Json<RestoreReques
     if app.0.busy() {
         return error(StatusCode::CONFLICT, "Another job is running");
     }
-    let Some(video) = app.0.pending_videos.lock().unwrap().remove(&request.video) else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "The video upload has expired; upload it again",
-        );
+    let (source, name) = match (&request.video, &request.url) {
+        (Some(video), None) => {
+            let Some(video) = app.0.pending_videos.lock().unwrap().remove(video) else {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "The video upload has expired; upload it again",
+                );
+            };
+            let stem = Path::new(&request.name)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or_else(|| "backup".into());
+            (Source::Uploaded(video), stem)
+        }
+        (None, Some(url)) => match youtube::video_id(url) {
+            Ok(id) => (Source::YouTube(id.clone()), id),
+            Err(problem) => return error(StatusCode::BAD_REQUEST, problem),
+        },
+        _ => return error(StatusCode::BAD_REQUEST, "Choose a video or paste a link"),
     };
-    let stem = Path::new(&request.name)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "backup".into());
-    let job = Job::new(random_id(), Kind::Restore, format!("{stem}-restored"));
+    let job = Job::new(random_id(), Kind::Restore, format!("{name}-restored"));
     app.0.jobs.lock().unwrap().insert(0, job.clone());
     let options = jobs::RestoreOptions {
         passphrase,
@@ -840,8 +865,26 @@ async fn start_restore(State(app): State<App>, Json(request): Json<RestoreReques
     let tmp = app.0.tmp.clone();
     let reply = job.summary();
     tokio::task::spawn_blocking(move || {
-        job.run(|ctx| jobs::restore(&job, &video.path, &tmp, options, ctx));
-        drop(video);
+        match source {
+            Source::Uploaded(video) => {
+                job.run(|ctx| jobs::restore(&job, &video.path, &tmp, options, ctx));
+                drop(video);
+            }
+            Source::YouTube(id) => {
+                // The job's own folder, so partial downloads go with it.
+                let folder = tmp.join(&job.id);
+                job.run(|ctx| {
+                    private_dir(&folder)?;
+                    job.set_phase("Downloading the video");
+                    let room = space::available(&tmp)
+                        .unwrap_or(u64::MAX)
+                        .saturating_sub(1 << 30);
+                    let video = youtube::download(&id, &folder, room, &job.progress, ctx)?;
+                    jobs::restore(&job, &video, &tmp, options, ctx)
+                });
+                let _ = fs::remove_dir_all(&folder);
+            }
+        }
         app.0.remember(&job);
     });
     Json(reply).into_response()

@@ -1,0 +1,53 @@
+# The web interface as a system service. Installed by scripts/install-web.sh.
+[Unit]
+Description=YouTube Storage web interface
+Documentation=https://github.com/slinghshot/youtube-storage-hardened
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=youtube-storage
+Group=youtube-storage
+ExecStart=/usr/local/bin/youtube-storage web --listen 0.0.0.0:8765
+Restart=on-failure
+RestartSec=5
+
+# Settings, history, videos and encrypted temporary files: /var/lib/youtube-storage, owner-only.
+StateDirectory=youtube-storage
+StateDirectoryMode=0700
+UMask=0077
+
+# Keep what the service can see and do to what it needs.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# No core dumps: the process holds keys.
+LimitCORE=0
+# A backup or restore needs about 512 MiB for key derivation, plus FFmpeg.
+MemoryMax=3G
+TasksMax=256
+# MemoryDenyWriteExecute is left off: yt-dlp's JavaScript runtime (Deno) needs it.
+
+[Install]
+WantedBy=multi-user.target

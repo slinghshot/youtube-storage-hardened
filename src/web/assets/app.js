@@ -308,14 +308,24 @@ $("backup-form").addEventListener("submit", async (event) => {
 
 // ---- Restore -------------------------------------------------------------------------------
 
+const restoreSource = () => document.querySelector("input[name=restore-source]:checked").value;
+for (const radio of document.querySelectorAll("input[name=restore-source]")) {
+  radio.addEventListener("change", () => {
+    $("restore-file-field").hidden = restoreSource() !== "file";
+    $("restore-link-field").hidden = restoreSource() !== "link";
+  });
+}
+
 $("restore-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const status = $("restore-status");
   const progress = $("restore-progress");
+  const fromLink = restoreSource() === "link";
   const video = $("restore-video").files[0];
+  const link = $("restore-link").value.trim();
   const legacy = $("restore-legacy").checked;
-  if (!video) {
-    status.textContent = "Choose the backup video first.";
+  if (fromLink ? !link : !video) {
+    status.textContent = fromLink ? "Paste the video's YouTube link." : "Choose the backup video first.";
     return;
   }
   if (!legacy && !$("restore-passphrase").value) {
@@ -327,17 +337,22 @@ $("restore-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   progress.hidden = false;
   progress.value = 0;
-  status.textContent = "Uploading the video…";
   try {
-    const uploaded = await upload("/api/videos", video, (done, total) => {
-      progress.value = total ? done / total : 0;
-      status.textContent = `Uploading the video… ${Math.round((100 * done) / (total || 1))}%`;
-    });
+    let source;
+    if (fromLink) {
+      source = { url: link };
+    } else {
+      status.textContent = "Uploading the video…";
+      const uploaded = await upload("/api/videos", video, (done, total) => {
+        progress.value = total ? done / total : 0;
+        status.textContent = `Uploading the video… ${Math.round((100 * done) / (total || 1))}%`;
+      });
+      source = { video: uploaded.video, name: video.name };
+    }
     status.textContent = "Starting the restore…";
     const maxMb = number("restore-max-mb");
     await api("POST", "/api/restores", {
-      video: uploaded.video,
-      name: video.name,
+      ...source,
       passphrase: $("restore-passphrase").value,
       legacy,
       zip_password: $("restore-zip-password").value || undefined,
@@ -388,9 +403,16 @@ function renderJob(job) {
   } else {
     progress.removeAttribute("value");
   }
-  const phase = state === "running" && job.total
-    ? `${job.phase}: frame ${job.done} of ${job.total}`
-    : state === "running" ? job.phase : "";
+  let phase = "";
+  if (state === "running") {
+    if (job.phase.startsWith("Downloading") && job.total) {
+      phase = `${job.phase}: ${job.done}%`;
+    } else if (job.total) {
+      phase = `${job.phase}: frame ${job.done} of ${job.total}`;
+    } else {
+      phase = job.phase;
+    }
+  }
   item.querySelector(".job-phase").textContent = phase;
   item.querySelector(".job-error").textContent = job.status.error || "";
   const log = item.querySelector(".job-log");
