@@ -39,9 +39,46 @@ def check(condition, message):
     print(f"ok   {message}")
 
 
+FAKE_YTDLP = r"""#!/bin/sh
+# A stand-in yt-dlp: fails unless called the way the server must call it, then "downloads"
+# $FAKE_VIDEO.
+paths=""; output=""; seen=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --paths) paths=$2; shift ;;
+    --output) output=$2; shift ;;
+    --ignore-config|--no-playlist|--no-cache-dir) seen="$seen $1" ;;
+    --use-extractors) [ "$2" = youtube ] && seen="$seen $1"; shift ;;
+    --batch-file) [ "$2" = - ] && seen="$seen $1"; shift ;;
+    --max-downloads|--progress-template|--format|--max-filesize|--print) shift ;;
+  esac
+  shift
+done
+case "$seen" in
+  *--ignore-config*--no-playlist*--use-extractors*--no-cache-dir*--batch-file*) ;;
+  *) echo "missing hardening options:$seen" >&2; exit 2 ;;
+esac
+read -r url
+[ "$url" = "https://www.youtube.com/watch?v=dQw4w9WgXcQ" ] || { echo "unexpected link $url" >&2; exit 3; }
+file="$paths/$(echo "$output" | sed 's/%(ext)s/mp4/')"
+echo "progress  50.0%"
+cp "$FAKE_VIDEO" "$file"
+echo "progress 100.0%"
+echo "$file"
+"""
+
+
 class Server:
     def __init__(self, state, set_password=True):
-        env = dict(os.environ, STATE_DIRECTORY=state)
+        work = os.path.dirname(state)
+        bin_dir = os.path.join(work, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        fake = os.path.join(bin_dir, "yt-dlp")
+        with open(fake, "w") as handle:
+            handle.write(FAKE_YTDLP)
+        os.chmod(fake, 0o755)
+        env = dict(os.environ, STATE_DIRECTORY=state, FAKE_VIDEO=os.path.join(work, "fake.mp4"),
+                   PATH=bin_dir + os.pathsep + os.environ["PATH"])
         if set_password:
             subprocess.run([BINARY, "--passphrase-stdin", "web", "--set-password"], input=PASSWORD.encode(),
                            env=env, check=True, stdout=subprocess.DEVNULL)
@@ -319,6 +356,20 @@ def round_trip(server, state, work):
     check(data == b"<script>alert(1)</script>" and headers["Content-Type"] == "application/octet-stream"
           and "attachment" in headers["Content-Disposition"] and "page.html" in headers["Content-Disposition"],
           "a one-file backup downloads as that file, as an attachment (never shown in the page)")
+
+    open(os.path.join(work, "fake.mp4"), "wb").write(video)
+    status, _, data = server.request("POST", "/api/restores", {"url": "https://evil.example/x", "passphrase": "p"}, CSRF)
+    check(status == 400 and "YouTube" in data.get("error", ""), "a link that isn't YouTube is refused")
+    status, _, job = server.request("POST", "/api/restores", {
+        "url": "https://youtu.be/dQw4w9WgXcQ?si=share", "passphrase": "long enough passphrase"}, CSRF)
+    done = server.wait(job["id"])
+    _, _, data = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    restored = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
+    check(done["status"]["state"] == "done" and done["name"] == "dQw4w9WgXcQ-restored"
+          and restored == {path: data for path, data, _ in files},
+          "a backup restores from a YouTube link (yt-dlp called hardened, link on stdin)")
+    check(os.listdir(os.path.join(state, "tmp")) == [], "the link download leaves nothing behind")
 
     fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures", "videos")
     crafted = open(os.path.join(fixtures, "v0.2-crafted.mp4"), "rb").read()

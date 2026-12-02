@@ -81,9 +81,20 @@
     <section id="tab-restore" class="tab narrow" hidden>
       <h2>Restore a backup video</h2>
       <form id="restore-form" class="card">
-        <label for="restore-video">Backup video</label>
-        <input type="file" id="restore-video" accept="video/*,.mp4,.mkv,.webm,.mov" required>
-        <p class="note">Download the best version of the video, for example with <code>yt-dlp -f 'bv*+ba/b'</code>.</p>
+        <fieldset class="choice">
+          <legend class="label">Backup video</legend>
+          <label class="check"><input type="radio" name="restore-source" value="file" checked> Upload a video file</label>
+          <label class="check"><input type="radio" name="restore-source" value="link"> Download it from a YouTube link</label>
+        </fieldset>
+        <div id="restore-file-field" class="field">
+          <input type="file" id="restore-video" accept="video/*,.mp4,.mkv,.webm,.mov" aria-label="Backup video file">
+          <p class="note">Use the best version of the video, for example downloaded with <code>yt-dlp -f 'bv*+ba/b'</code>.</p>
+        </div>
+        <div id="restore-link-field" class="field" hidden>
+          <label for="restore-link">YouTube link</label>
+          <input type="url" id="restore-link" placeholder="https://youtu.be/…" autocomplete="off">
+          <p class="note">The server downloads the best version with yt-dlp.</p>
+        </div>
         <label for="restore-passphrase">Passphrase</label>
         <input type="password" id="restore-passphrase" autocomplete="current-password">
         <details>

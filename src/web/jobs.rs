@@ -105,7 +105,7 @@ impl Job {
         }
     }
 
-    fn set_phase(&self, phase: &'static str) {
+    pub fn set_phase(&self, phase: &'static str) {
         *self.phase.lock().unwrap() = phase;
     }
 
