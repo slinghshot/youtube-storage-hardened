@@ -281,9 +281,13 @@ mod tests {
             let mut sink = Vec::new();
             reader.read_to_end(&mut sink)
         };
-        // A flipped bit.
+        // A flipped bit (whatever the random key made that byte).
         let mut reader = written(&data)?;
-        reader.file.write_all_at(&[0x55], RECORD as u64 + 7)?;
+        let mut byte = [0u8; 1];
+        reader.file.read_exact_at(&mut byte, RECORD as u64 + 7)?;
+        reader
+            .file
+            .write_all_at(&[byte[0] ^ 1], RECORD as u64 + 7)?;
         assert!(read_all(&mut reader).is_err());
         // Records swapped.
         let mut reader = written(&data)?;
