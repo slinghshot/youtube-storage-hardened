@@ -4,7 +4,7 @@ This Rust CLI encodes a file or folder into high-contrast video frames. Upload a
 
 ## Build
 
-Install Rust 1.95 and FFmpeg with the libx264 encoder. Use a current FFmpeg installation from a trusted source and ensure its executable is first on your PATH.
+Install Rust 1.95 and FFmpeg 5.1 or later with the libx264 encoder. Use a current FFmpeg installation from a trusted source and ensure its executable is first on your PATH.
 
 ```sh
 cargo build --release --locked
@@ -31,9 +31,9 @@ youtube-storage compress --file ./documents --audio ./narration.wav --output ./v
 
 The soundtrack is audible to anyone who can play the video, without the backup passphrase. FFmpeg loops or trims it to the video duration and encodes it as AAC. WAV, MP3, FLAC, M4A, AAC and Ogg inputs with at least 0.1 seconds of audio are supported. Omit `--audio` for a video-only backup.
 
-Compression prompts for a passphrase twice on the terminal. It encrypts the complete ZIP, including entry names, using Argon2id with a fresh random salt and chunked AES-256-GCM. The authentication tags bind each chunk to its position and the complete payload length. Keep the passphrase in a password manager. Restore verifies authentication before creating output files. The MP4 basename, video length, and the exact size of the encrypted archive remain visible. Compression refuses to overwrite an existing video, and both commands check their output paths before asking for the passphrase. Press Ctrl-C to cancel. The partial video or restore folder is removed.
+Compression prompts for a passphrase twice on the terminal. It encrypts the complete ZIP, including entry names, using Argon2id with a fresh random salt and chunked AES-256-GCM. The authentication tags bind each chunk to its position and the complete payload length. Use at least 12 characters, for example several random words: anyone who downloads the video can try to guess the passphrase offline, so shorter ones get a warning (the GUI asks before continuing). Keep the passphrase in a password manager. Restore verifies authentication before creating output files. The MP4 basename, video length, and the exact size of the encrypted archive remain visible. Compression refuses to overwrite an existing video, and both commands check their output paths before asking for the passphrase. Press Ctrl-C to cancel. The partial video or restore folder is removed.
 
-Choose a trusted output parent directory and a new destination name. The restore root is owner-only and files are created with mode 0600. Backups support regular files and folders with any name Linux allows, as long as it is valid UTF-8 and has no backslash (ZIP tools read a backslash as a folder separator). Links and special files are unsupported. The error names the file to rename or move. Avoid modifying the source tree during compression.
+Choose a trusted output parent directory and a new destination name. The restore root is owner-only. Files are created with mode 0600, or 0700 if the owner could execute them, and get back their modification times, as do folders. Older backups restore with mode 0600 and the restore time. Backups support regular files and folders with any name Linux allows, as long as it is valid UTF-8 and has no backslash (ZIP tools read a backslash as a folder separator). The error names the file to rename or move. Links and special files (sockets, pipes, devices) are skipped with a warning that lists them, and links are never followed. Avoid modifying the source tree during compression.
 
 New backups use ZIP64 and have no fixed archive, expanded-data, or video file size cap. They hold up to 250,000 files and folders. Restores accept the same by default, or 4,096 for `--legacy`; `--max-entries` raises either limit. Archive processing uses fixed-size buffers. Encrypted chunks go directly to the video encoder.
 

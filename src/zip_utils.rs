@@ -6,12 +6,45 @@ use cap_std::{ambient_authority, fs::Dir};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
-use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+use zip::{
+    extra_fields::ExtraField,
+    read::ZipFile,
+    write::{FullFileOptions, SimpleFileOptions},
+    ZipArchive, ZipWriter,
+};
+
+/// Entry options that keep the modification time and whether the owner may execute the
+/// file. Times outside 1970–2106 (the ZIP extended timestamp's range) are left out.
+fn entry_options(
+    base: SimpleFileOptions,
+    metadata: &fs::Metadata,
+) -> Result<FullFileOptions<'static, 'static>> {
+    let executable = metadata.is_file() && metadata.permissions().mode() & 0o100 != 0;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|age| u32::try_from(age.as_secs()).ok());
+    Ok(base
+        .unix_permissions(if executable { 0o700 } else { 0o600 })
+        .with_extended_timestamp(modified, None, None)?)
+}
+
+/// The modification time an entry recorded, if it has an extended timestamp.
+fn recorded_time<R: Read>(entry: &ZipFile<'_, R>) -> Option<SystemTime> {
+    entry.extra_data_fields().find_map(|field| match field {
+        ExtraField::ExtendedTimestamp(timestamp) => timestamp
+            .mod_time()
+            .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into())),
+        _ => None,
+    })
+}
 
 /// Why one path component can't be stored, if it can't. Any other name Linux allows is fine.
 fn check_component(part: &str) -> std::result::Result<(), &'static str> {
@@ -67,7 +100,14 @@ fn open_source(input: &Path) -> Result<Source> {
     })
 }
 
-/// The archive name for a walked entry, after the name and file-type checks.
+/// Only folders and regular files are backed up. Links and special files (sockets, pipes,
+/// devices) are skipped, and links are never followed.
+fn backed_up(entry: &walkdir::DirEntry) -> bool {
+    let kind = entry.file_type();
+    kind.is_dir() || kind.is_file()
+}
+
+/// The archive name for a walked entry, after the name check.
 fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
     let path = entry.path();
     let name = path
@@ -78,14 +118,6 @@ fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
     entry_path(&name).map_err(|reason| {
         format!("Cannot back up {path:?}: {reason}. Rename it or move it out of the folder.")
     })?;
-    let kind = entry.file_type();
-    if !kind.is_dir() && !kind.is_file() {
-        return Err(format!(
-            "Cannot back up {path:?}: links and special files are not supported. \
-             Remove it or move it out of the folder."
-        )
-        .into());
-    }
     Ok(name)
 }
 
@@ -100,21 +132,62 @@ fn too_many(input: &Path, max_entries: usize) -> Box<dyn std::error::Error> {
 /// What the pre-scan found.
 #[derive(Debug)]
 pub struct Scan {
+    /// Folders and regular files to back up.
     pub entries: usize,
     /// Total size of the regular files.
     pub bytes: u64,
+    /// Links and special files that will be left out.
+    pub skipped: usize,
+    /// The first few of them, to show the user.
+    pub skipped_examples: Vec<PathBuf>,
 }
 
-/// Walk the source without reading any file: count entries, add up sizes and check every
-/// name and file type, so problems are reported before the passphrase prompt.
+/// How many skipped paths a warning lists.
+const SHOWN: usize = 20;
+
+impl Scan {
+    /// Tell the user which links and special files the backup leaves out.
+    pub fn report_skipped(&self) {
+        if self.skipped == 0 {
+            return;
+        }
+        let noun = if self.skipped == 1 {
+            "link or special file"
+        } else {
+            "links and special files"
+        };
+        eprintln!(
+            "Warning: skipped {} {noun}; only regular files and folders are backed up:",
+            self.skipped
+        );
+        for path in &self.skipped_examples {
+            eprintln!("  {path:?}");
+        }
+        if self.skipped > SHOWN {
+            eprintln!("  ...and {} more", self.skipped - SHOWN);
+        }
+    }
+}
+
+/// Walk the source without reading any file: count entries, add up sizes, check every name
+/// and note what will be skipped, so problems are reported before the passphrase prompt.
 pub fn scan(input: &Path, max_entries: usize) -> Result<Scan> {
     let source = open_source(input)?;
     let mut scan = Scan {
         entries: 0,
         bytes: 0,
+        skipped: 0,
+        skipped_examples: Vec::new(),
     };
     for item in WalkDir::new(&source.absolute).follow_root_links(false) {
         let entry = item?;
+        if !backed_up(&entry) {
+            scan.skipped += 1;
+            if scan.skipped_examples.len() < SHOWN {
+                scan.skipped_examples.push(entry.into_path());
+            }
+            continue;
+        }
         scan.entries += 1;
         if scan.entries > max_entries {
             return Err(too_many(input, max_entries));
@@ -138,22 +211,21 @@ pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<F
         ambient_authority(),
     )?;
     let mut writer = ZipWriter::new(tempfile::tempfile_in(temp_dir)?);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o600);
-    for (i, item) in WalkDir::new(&absolute)
-        .follow_root_links(false)
-        .into_iter()
-        .enumerate()
-    {
-        if i >= max_entries {
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut entries = 0;
+    for item in WalkDir::new(&absolute).follow_root_links(false) {
+        let entry = item?;
+        if !backed_up(&entry) {
+            continue;
+        }
+        entries += 1;
+        if entries > max_entries {
             return Err(too_many(input, max_entries));
         }
-        let entry = item?;
         let name = entry_name(&entry, &parent)?;
         let path = entry.path();
         if entry.file_type().is_dir() {
-            writer.add_directory(name, options)?;
+            writer.add_directory(name, entry_options(options, &entry.metadata()?)?)?;
             continue;
         }
         let scoped = if meta.is_dir() {
@@ -163,11 +235,13 @@ pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<F
         };
         let file = root
             .open(scoped)
-            .map_err(|error| format!("Cannot read {path:?}: {error}"))?;
-        if !file.metadata()?.is_file() {
+            .map_err(|error| format!("Cannot read {path:?}: {error}"))?
+            .into_std();
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(format!("Cannot back up {path:?}: it is no longer a regular file").into());
         }
-        writer.start_file(name, options.large_file(true))?;
+        writer.start_file(name, entry_options(options.large_file(true), &metadata)?)?;
         io::copy(&mut &file, &mut writer)
             .map_err(|error| format!("Cannot read {path:?}: {error}"))?;
     }
@@ -289,6 +363,8 @@ fn extract_entries(
 ) -> Result<()> {
     let _busy = Busy::new();
     let mut skipped = Vec::new();
+    // Folder times are set after extraction, since adding files to a folder changes its time.
+    let mut folder_times = Vec::new();
     for i in 0..archive.len() {
         if CANCELLED.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
@@ -324,12 +400,20 @@ fn extract_entries(
         if entry.is_dir() {
             fs::create_dir_all(&path)
                 .map_err(|error| format!("Cannot create {path:?}: {error}"))?;
+            if let Some(time) = recorded_time(&entry) {
+                folder_times.push((path, time));
+            }
             continue;
         }
         let parent = path.parent().ok_or("Invalid ZIP entry")?;
         fs::create_dir_all(parent).map_err(|error| format!("Cannot create {parent:?}: {error}"))?;
+        // Only an authenticated backup may mark files executable.
+        let executable = !legacy && entry.unix_mode().is_some_and(|mode| mode & 0o100 != 0);
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
+        options
+            .write(true)
+            .create_new(true)
+            .mode(if executable { 0o700 } else { 0o600 });
         if entry.size() > remaining {
             return Err("Expanded backup exceeds limit".into());
         }
@@ -343,9 +427,19 @@ fn extract_entries(
         if copied != entry.size() {
             return Err(format!("Size mismatch in backup entry {name:?}").into());
         }
+        if let Some(time) = recorded_time(&entry) {
+            target
+                .set_modified(time)
+                .map_err(|error| format!("Cannot set the time of {path:?}: {error}"))?;
+        }
         remaining = remaining
             .checked_sub(copied)
             .ok_or("Expanded backup exceeds limit")?;
+    }
+    for (path, time) in folder_times {
+        File::open(&path)
+            .and_then(|folder| folder.set_modified(time))
+            .map_err(|error| format!("Cannot set the time of {path:?}: {error}"))?;
     }
     if !skipped.is_empty() {
         eprintln!(
@@ -391,11 +485,79 @@ mod tests {
     }
 
     #[test]
-    fn refuses_links_in_backup() -> Result<()> {
+    fn keeps_modification_times_and_the_executable_bit() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        fs::write(temp.path().join("real"), b"test")?;
-        std::os::unix::fs::symlink("real", temp.path().join("alias"))?;
-        assert!(create_zip(temp.path(), MAX_ENTRIES, &std::env::temp_dir()).is_err());
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("sub"))?;
+        fs::write(source.join("script.sh"), b"#!/bin/sh\n")?;
+        fs::set_permissions(source.join("script.sh"), fs::Permissions::from_mode(0o755))?;
+        fs::write(source.join("sub/notes.txt"), b"notes")?;
+        let times = [
+            ("script.sh", 1_600_000_000),
+            ("sub/notes.txt", 1_500_000_000),
+            ("sub", 1_400_000_000),
+        ];
+        for (path, secs) in times {
+            File::open(source.join(path))?.set_modified(UNIX_EPOCH + Duration::from_secs(secs))?;
+        }
+        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let out = temp.path().join("out");
+        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        let restored = out.join("source");
+        for (path, secs) in times {
+            let modified = fs::metadata(restored.join(path))?.modified()?;
+            assert_eq!(modified, UNIX_EPOCH + Duration::from_secs(secs), "{path}");
+        }
+        let mode = |path: &str| -> Result<u32> {
+            Ok(fs::metadata(restored.join(path))?.permissions().mode() & 0o777)
+        };
+        assert_eq!(mode("script.sh")?, 0o700);
+        assert_eq!(mode("sub/notes.txt")?, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_restores_ignore_the_executable_bit() -> Result<()> {
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.start_file("tool", SimpleFileOptions::default().unix_permissions(0o755))?;
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("out");
+        restore(writer.finish()?, &out, None, u64::MAX, true, MAX_ENTRIES)?;
+        assert_eq!(
+            fs::metadata(out.join("tool"))?.permissions().mode() & 0o777,
+            0o600
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_links_and_special_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("private.txt"), b"not in the backup")?;
+        fs::create_dir(&source)?;
+        fs::write(source.join("real"), b"test")?;
+        std::os::unix::fs::symlink("real", source.join("alias"))?;
+        std::os::unix::fs::symlink(&outside, source.join("linked-folder"))?;
+        let _socket = std::os::unix::net::UnixListener::bind(source.join("socket"))?;
+        let found = scan(&source, MAX_ENTRIES)?;
+        assert_eq!((found.entries, found.skipped), (2, 3));
+        assert!(found.skipped_examples.contains(&source.join("alias")));
+        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let out = temp.path().join("out");
+        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        let restored: Vec<_> = walkdir::WalkDir::new(&out)
+            .min_depth(1)
+            .into_iter()
+            .map(|entry| Ok(entry?.path().strip_prefix(&out)?.to_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(
+            restored,
+            [Path::new("source"), Path::new("source/real")],
+            "only the folder and the regular file are backed up"
+        );
         Ok(())
     }
 

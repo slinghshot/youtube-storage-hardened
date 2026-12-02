@@ -151,8 +151,9 @@ pub fn decode<T>(
             "0:v:0",
             "-vf",
             "scale=1280:720",
-            "-vsync",
-            "0",
+            // Pass every decoded frame through unchanged (FFmpeg 5.1 or later).
+            "-fps_mode",
+            "passthrough",
             "-pix_fmt",
             "gray",
             "-threads",
@@ -335,29 +336,7 @@ impl<R: Read> Read for Frames<'_, R> {
             }
             self.count += 1;
             self.watchdog.progress();
-            for (index, byte) in self.bytes.iter_mut().enumerate() {
-                let y = index / (WIDTH / (BLOCK * 8)) * BLOCK;
-                let x = index % (WIDTH / (BLOCK * 8)) * BLOCK * 8;
-                *byte = 0;
-                for bit in 0..8 {
-                    let i = y * WIDTH + x + bit * BLOCK;
-                    let samples = [
-                        i + 2 * WIDTH + 2,
-                        i + WIDTH + 1,
-                        i + WIDTH + 2,
-                        i + 2 * WIDTH + 1,
-                        i + 2 * WIDTH + 2,
-                    ];
-                    if samples
-                        .iter()
-                        .map(|&k| u32::from(self.pixels[k]))
-                        .sum::<u32>()
-                        > 128 * 5
-                    {
-                        *byte |= 1 << bit;
-                    }
-                }
-            }
+            sample_frame(&self.pixels, &mut self.bytes);
             self.offset = 0;
         }
         let count = output.len().min(FRAME_BYTES - self.offset);
@@ -367,9 +346,81 @@ impl<R: Read> Read for Frames<'_, R> {
     }
 }
 
+/// Read each 4×4 block as one bit: set when the mean of its 4 centre pixels is above 128.
+/// The edges are skipped because re-encoding blurs them into the neighbouring blocks.
+fn sample_frame(pixels: &[u8], bytes: &mut [u8; FRAME_BYTES]) {
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let y = index / (WIDTH / (BLOCK * 8)) * BLOCK;
+        let x = index % (WIDTH / (BLOCK * 8)) * BLOCK * 8;
+        *byte = 0;
+        for bit in 0..8 {
+            let i = y * WIDTH + x + bit * BLOCK;
+            let centre = [
+                i + WIDTH + 1,
+                i + WIDTH + 2,
+                i + 2 * WIDTH + 1,
+                i + 2 * WIDTH + 2,
+            ];
+            if centre.iter().map(|&k| u32::from(pixels[k])).sum::<u32>() > 128 * 4 {
+                *byte |= 1 << bit;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    /// Draw `bytes` as 4×4 blocks, with the given dark and bright levels.
+    fn render(bytes: &[u8; FRAME_BYTES], dark: u8, bright: u8) -> Vec<u8> {
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        for bit in 0..FRAME_BYTES * 8 {
+            let (row, column) = (bit / (WIDTH / BLOCK), bit % (WIDTH / BLOCK));
+            let value = if bytes[bit / 8] >> (bit % 8) & 1 == 1 {
+                bright
+            } else {
+                dark
+            };
+            for y in 0..BLOCK {
+                let start = (row * BLOCK + y) * WIDTH + column * BLOCK;
+                pixels[start..start + BLOCK].fill(value);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn sampler_reads_noisy_blocks() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut bytes = [0; FRAME_BYTES];
+        rng.fill(&mut bytes[..]);
+        let mut pixels = render(&bytes, 40, 215);
+        for pixel in pixels.iter_mut() {
+            *pixel = (i32::from(*pixel) + rng.gen_range(-35..=35)).clamp(0, 255) as u8;
+        }
+        // Damage that stays on the block edges must not matter.
+        for row in (0..HEIGHT).step_by(BLOCK) {
+            for pixel in &mut pixels[row * WIDTH..(row + 1) * WIDTH] {
+                *pixel = 255 - *pixel;
+            }
+        }
+        let mut sampled = [0; FRAME_BYTES];
+        sample_frame(&pixels, &mut sampled);
+        assert!(sampled == bytes);
+    }
+
+    #[test]
+    fn sampler_weighs_centre_pixels_equally() {
+        // One bright centre pixel among three dark ones reads as dark. The old sampler
+        // counted that pixel twice and read the block as bright.
+        let mut pixels = render(&[0; FRAME_BYTES], 60, 60);
+        pixels[2 * WIDTH + 2] = 255;
+        let mut sampled = [0xff; FRAME_BYTES];
+        sample_frame(&pixels, &mut sampled);
+        assert_eq!(sampled[0], 0);
+    }
 
     #[test]
     fn capacity_follows_duration_and_rate() {

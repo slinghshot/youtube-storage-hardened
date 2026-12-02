@@ -68,12 +68,24 @@ def main():
         check(gui.suggest_output("/a/clip.MP4", True) == "/a/clip-backup.mp4",
               "an .mp4 source doesn't suggest itself as the output")
         check(gui.suggest_output("/v/backup.mp4", False) == "/v/backup-restored", "restore folder name")
+        check(gui.warnings("Warning: the passphrase has only 2 characters.\nWarning: skipped 1 link or "
+                           "special file; only regular files and folders are backed up:\n  \"/a/b\"\n")
+              == 'Warning: skipped 1 link or special file; only regular files and folders are backed up:\n  "/a/b"',
+              "the window shows warnings, except the passphrase one it already asked about")
 
         with open("note.txt", "w") as handle:
             handle.write("hello\n")
         job = gui.Job(BINARY, ["compress", "--file", "note.txt", "--output", "note.mp4",
                                "--passphrase-stdin"], "pw")
         check(job.wait() == "" and os.path.exists("note.mp4"), "compress succeeds")
+        os.makedirs("linked")
+        with open("linked/real.txt", "w") as handle:
+            handle.write("kept\n")
+        os.symlink("real.txt", "linked/alias")
+        job = gui.Job(BINARY, ["compress", "--file", "linked", "--output", "linked.mp4",
+                               "--passphrase-stdin"], "pw")
+        check(job.wait() == "" and "skipped 1 link or special file" in job.warnings and "alias" in job.warnings,
+              "a skipped link succeeds with a warning the window can show")
         error = gui.Job(BINARY, ["decompress", "--file", "note.mp4", "--output", "bad",
                                  "--passphrase-stdin"], "wrong").wait()
         check("incorrect passphrase" in error and not os.path.exists("bad"), "a wrong passphrase is reported")

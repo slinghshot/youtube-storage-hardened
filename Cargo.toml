@@ -5,11 +5,16 @@ edition = "2021"
 rust-version = "1.95"
 
 [dependencies]
-aes-gcm = "0.10"
+# aes, ghash and polyval are listed only to turn on their zeroize features, which wipe
+# the AES round keys and the GHASH key when a cipher is dropped.
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 argon2 = "0.5"
 cap-std = "3"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
+ghash = { version = "0.5", features = ["zeroize"] }
+polyval = { version = "0.6", features = ["zeroize"] }
 rand = "0.8"
 rpassword = "7"
 rustix = { version = "1.1", features = ["fs"] }

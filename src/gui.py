@@ -11,6 +11,8 @@ from tkinter import filedialog, messagebox, ttk
 
 # Seconds to wait for a cancelled command to clean up before killing it outright.
 CANCEL_GRACE = 15
+# Shorter passphrases need confirmation when creating a backup (the CLI warns below this).
+RECOMMENDED_PASSPHRASE = 12
 
 
 def suggest_output(source, create):
@@ -23,6 +25,22 @@ def suggest_output(source, create):
     return str(path.with_name(name))
 
 
+def warnings(stderr):
+    """The warning lines (and their indented details) from a command's error output."""
+    lines, keep = [], False
+    for line in stderr.splitlines():
+        # The window already asked about a short passphrase before starting.
+        if line.startswith("Warning: the passphrase"):
+            keep = False
+        elif line.startswith("Warning:"):
+            keep = True
+        elif not line.startswith("  "):
+            keep = False
+        if keep:
+            lines.append(line)
+    return "\n".join(lines[:40])
+
+
 class Job:
     """One CLI command, in its own process group. Cancelling sends SIGTERM so the command
     stops FFmpeg and removes its partial output; kill() is the fallback if it doesn't stop."""
@@ -33,6 +51,8 @@ class Job:
                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                         start_new_session=True)
         self.secret = secret
+        # Warnings printed by a command that succeeded, such as skipped links.
+        self.warnings = ""
 
     def wait(self):
         """Run to completion. Returns an error message, or "" on success."""
@@ -43,6 +63,7 @@ class Job:
         finally:
             self.secret = ""
         if self.process.returncode == 0:
+            self.warnings = warnings(stderr.decode("utf-8", "replace"))
             return ""
         return stderr[-3000:].decode("utf-8", "replace").strip() or "The operation failed."
 
@@ -142,6 +163,13 @@ class BackupForm(ttk.Frame):
         if self.create and secret != self.confirm.get():
             messagebox.showerror("Passphrase mismatch", "Enter the same passphrase in both fields.")
             return
+        if self.create and len(secret) < RECOMMENDED_PASSPHRASE and not messagebox.askyesno(
+                "Short passphrase",
+                f"The passphrase has only {len(secret)} characters. Anyone who downloads the video can "
+                f"try to guess it offline. Use at least {RECOMMENDED_PASSPHRASE}, for example several "
+                "random words.\n\nCreate the backup with this passphrase anyway?",
+                icon="warning", default="no"):
+            return
         if os.path.lexists(self.output.get()):
             messagebox.showerror("Destination exists", "Choose a new output path.")
             return
@@ -190,6 +218,8 @@ def main(executable):
             messagebox.showerror("Backup operation failed", error)
         else:
             status.set("Saved to " + destination)
+            if job.warnings:
+                messagebox.showwarning("Finished with warnings", job.warnings)
 
     def start(args, secret, destination):
         if state["job"]:
