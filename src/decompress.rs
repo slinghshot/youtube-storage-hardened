@@ -227,10 +227,22 @@ fn damage_message(
             "The video ended after {frames} frames, but the backup needs {total}. The \
              download is probably incomplete."
         ),
-        _ => format!(
-            "The video is too damaged to restore: {damage}. Everything before that was \
-             repaired. Try a higher-quality download, such as the 2160p version."
-        ),
+        _ => {
+            let first = match damage {
+                Damage::MissingGroup { first_frame, .. } | Damage::Group { first_frame, .. } => {
+                    *first_frame
+                }
+            };
+            let before = if first > 0 {
+                " Everything before them was repaired."
+            } else {
+                ""
+            };
+            format!(
+                "The video is too damaged to restore: {damage}.{before} Try the \
+                 highest-quality download available."
+            )
+        }
     }
 }
 
