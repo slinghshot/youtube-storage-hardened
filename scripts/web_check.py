@@ -21,6 +21,15 @@ PASSWORD = "first login password"
 CSRF = {"X-Requested-With": "youtube-storage"}
 
 
+def framed(entries):
+    """A backup upload body, as the page builds it: (path, data, mtime) entries."""
+    body = bytearray()
+    for path, data, mtime in entries:
+        header = json.dumps({"path": path, "size": len(data), "mtime": mtime}).encode()
+        body += len(header).to_bytes(4, "little") + header + data
+    return bytes(body + b"\0\0\0\0")
+
+
 def check(condition, message):
     if not condition:
         raise SystemExit(f"FAIL: {message}")
@@ -130,6 +139,25 @@ def main():
         server.request("POST", "/api/logout", headers=CSRF)
         server.cookie = first
         check(server.request("GET", "/api/session")[2] == {"logged_in": True}, "logging out ends only that session")
+
+        status, _, _ = server.request("POST", "/api/uploads", framed([("a.txt", b"x", None)]), CSRF)
+        check(status == 200, "a logged-in session can upload")
+        server.cookie = None
+        status, _, _ = server.request("POST", "/api/uploads", framed([("a.txt", b"x", None)]), CSRF)
+        check(status == 401, "uploads need a session")
+        server.cookie = first
+        status, _, _ = server.request("POST", "/api/uploads", framed([("a.txt", b"x", None)]))
+        check(status == 403, "uploads need the page's header")
+        status, _, data = server.request("POST", "/api/uploads", framed([("../escape", b"x", None)]), CSRF)
+        check(status == 400 and "Cannot back up" in data.get("error", ""), "an upload with a bad name is refused")
+        status, _, data = server.request(
+            "POST", "/api/uploads",
+            framed([("docs/a.txt", b"alpha", 1600000000), ("docs/sub/b.txt", b"beta", None)]), CSRF)
+        check(status == 200 and data["name"] == "docs" and data["entries"] == 4 and data["bytes"] == 9,
+              "a folder upload is staged")
+        tmp = os.path.join(state, "tmp")
+        check(stat.S_IMODE(os.stat(tmp).st_mode) == 0o700 and os.listdir(tmp) == [],
+              "staged uploads leave no named files")
 
         server.cookie = None
         for _ in range(5):

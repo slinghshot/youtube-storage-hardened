@@ -64,7 +64,7 @@ fn check_component(part: &str) -> std::result::Result<(), &'static str> {
 /// The relative path for a `/`-separated archive name. The error explains which part is
 /// not allowed. Each part becomes exactly one path component, so the path stays inside the
 /// restore folder.
-fn entry_path(name: &str) -> std::result::Result<PathBuf, String> {
+pub fn entry_path(name: &str) -> std::result::Result<PathBuf, String> {
     let parts: Vec<_> = name.strip_suffix('/').unwrap_or(name).split('/').collect();
     if name.len() > 4096 || parts.len() > 64 {
         return Err("the path is too long or too deeply nested".into());

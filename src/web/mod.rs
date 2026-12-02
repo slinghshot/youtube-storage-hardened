@@ -7,28 +7,34 @@
 
 mod assets;
 mod auth;
+mod upload;
 
-use crate::Result;
+use crate::{backup, constants, ctx::CancelToken, space, Result};
 use auth::{Auth, ConfigFile, Refused};
 use axum::{
-    extract::{Request, State},
+    body::Body,
+    extract::{DefaultBodyLimit, Path as UrlPath, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use futures_util::TryStreamExt;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    fs,
+    collections::HashMap,
+    fs, io,
     net::{IpAddr, SocketAddr},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+use tokio_util::io::{StreamReader, SyncIoBridge};
 
 pub use auth::set_password;
 
@@ -73,9 +79,21 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How long an upload waits for the backup that uses it.
+const UPLOAD_KEPT: Duration = Duration::from_secs(3600);
+
+struct Pending {
+    #[allow(dead_code)] // Encoded by backup jobs, next commit.
+    staged: upload::Staged,
+    created: Instant,
+}
+
 struct Inner {
     auth: Auth,
     hostname: String,
+    /// Encrypted temporary files go here.
+    tmp: PathBuf,
+    uploads: Mutex<HashMap<String, Pending>>,
 }
 
 #[derive(Clone)]
@@ -91,9 +109,13 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|name| name.trim().to_owned())
         .unwrap_or_default();
+    let tmp = state.join("tmp");
+    private_dir(&tmp)?;
     let app = App(Arc::new(Inner {
         auth: Auth::new(config_path, config),
         hostname,
+        tmp,
+        uploads: Mutex::new(HashMap::new()),
     }));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -110,6 +132,11 @@ fn router(app: App) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/password", post(change_password))
+        .route(
+            "/api/uploads",
+            post(upload_backup).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/uploads/{id}", axum::routing::delete(discard_upload))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -324,6 +351,78 @@ async fn change_password(
         Ok(()) => Json(json!({ "changed": true })).into_response(),
         Err(refusal) => refused(refusal),
     }
+}
+
+fn random_id() -> String {
+    let mut id = [0u8; 16];
+    OsRng.fill_bytes(&mut id);
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A request body as a blocking reader, for the engine's threads.
+fn blocking_body(body: Body) -> impl io::Read + Send + 'static {
+    SyncIoBridge::new(StreamReader::new(
+        body.into_data_stream().map_err(io::Error::other),
+    ))
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Receive a backup's files into an encrypted archive, ready to be encoded.
+async fn upload_backup(State(app): State<App>, headers: HeaderMap, body: Body) -> Response {
+    let Some(length) = content_length(&headers) else {
+        return error(StatusCode::LENGTH_REQUIRED, "The upload has no length");
+    };
+    let tmp = app.0.tmp.clone();
+    if let Err(problem) = space::require(&tmp, backup::archive_estimate(length, 0), "the upload") {
+        return error(StatusCode::INSUFFICIENT_STORAGE, &problem.to_string());
+    }
+    app.0
+        .uploads
+        .lock()
+        .unwrap()
+        .retain(|_, pending| pending.created.elapsed() < UPLOAD_KEPT);
+    let input = blocking_body(body);
+    let limits = upload::Limits {
+        entries: constants::MAX_ENTRIES,
+        bytes: length,
+    };
+    let staged = tokio::task::spawn_blocking(move || {
+        upload::stage(input, &tmp, &limits, &CancelToken::default()).map_err(|e| e.to_string())
+    })
+    .await;
+    match staged {
+        Ok(Ok(staged)) => {
+            let id = random_id();
+            let reply = json!({
+                "upload": id,
+                "name": staged.name,
+                "entries": staged.entries,
+                "bytes": staged.bytes,
+            });
+            let pending = Pending {
+                staged,
+                created: Instant::now(),
+            };
+            app.0.uploads.lock().unwrap().insert(id, pending);
+            Json(reply).into_response()
+        }
+        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, &message),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "The upload failed"),
+    }
+}
+
+/// Drop an upload that won't be used (its encrypted file goes with it).
+async fn discard_upload(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Response {
+    app.0.uploads.lock().unwrap().remove(&id);
+    Json(json!({ "discarded": true })).into_response()
 }
 
 #[cfg(test)]
