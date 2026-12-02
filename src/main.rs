@@ -1,3 +1,4 @@
+mod backup;
 mod compress;
 mod constants;
 mod ctx;
@@ -12,7 +13,7 @@ mod zip_utils;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use std::{
-    io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
+    io::{self, IsTerminal, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -132,12 +133,15 @@ fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
     Ok(value)
 }
 
-/// Ask for a passphrase with the decoder's clocks stopped.
-fn prompt(control: &decompress::Control, text: &str, piped: bool) -> Result<Zeroizing<String>> {
-    control.pause();
-    let secret = password(text, piped);
-    control.resume();
-    secret
+/// The CLI asks for a restore's passphrase on the terminal, or reads it from stdin.
+struct Prompt {
+    piped: bool,
+}
+
+impl backup::Secrets for Prompt {
+    fn passphrase(&mut self) -> Result<Zeroizing<String>> {
+        password("Backup passphrase: ", self.piped)
+    }
 }
 
 /// `echo` adds a newline that the terminal prompt and the GUI never send. Remove one.
@@ -150,16 +154,6 @@ fn trim_line_ending(value: &mut String) {
         // Truncation keeps the removed bytes inside the zeroized allocation.
         value.truncate(len);
     }
-}
-
-/// YTSTORE2 backups made with `echo pass | ... --passphrase-stdin` before newline stripping
-/// was added used the newline as part of the passphrase. Try those variants too.
-fn v2_candidates(secret: &str) -> [Zeroizing<String>; 3] {
-    [
-        Zeroizing::new(secret.to_owned()),
-        Zeroizing::new(format!("{secret}\n")),
-        Zeroizing::new(format!("{secret}\r\n")),
-    ]
 }
 
 fn run() -> Result<()> {
@@ -217,8 +211,7 @@ fn run() -> Result<()> {
                 ctx.notify(notice);
             }
             check_temp_outside(&temp_dir, &file)?;
-            // Deflate barely grows incompressible data; allow 1% plus per-entry headers.
-            let archive = scan.bytes + scan.bytes / 100 + scan.entries as u64 * 512 + (1 << 20);
+            let archive = backup::archive_estimate(scan.bytes, scan.entries as u64);
             space::require(&temp_dir, archive, "the temporary archive")?;
             let video = compress::estimated_video_size(&profile, encryption::v3_size(archive)?);
             space::require(parent_of(&output), video, "the video")?;
@@ -231,15 +224,12 @@ fn run() -> Result<()> {
             }
             let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir, &ctx.cancel)?;
             let size = zip.metadata()?.len();
-            compress::encode(
-                &output,
-                audio.as_deref(),
-                fps,
+            let options = backup::VideoOptions {
                 profile,
-                encryption::v3_size(size)?,
-                &ctx,
-                |output| encryption::encrypt_v3(zip, size, &secret, output),
-            )?;
+                fps,
+                audio,
+            };
+            backup::write_video(zip, size, &output, &options, &secret, &ctx)?;
             println!("Created {}", output.display());
             Ok(())
         }
@@ -256,79 +246,27 @@ fn run() -> Result<()> {
             check_new_path(&output, "restore folder")?;
             let temp_dir = temp_folder(temp_dir)?;
             let mut zip = tempfile::tempfile_in(&temp_dir)?;
+            let options = backup::ReadOptions {
+                legacy,
+                max_restore_bytes,
+                decode_timeout_secs,
+            };
+            let mut secrets = Prompt { piped };
             let authenticated =
-                decompress::decode(&file, decode_timeout_secs, &ctx, |size, input, control| {
-                    let mut magic = [0; 8];
-                    input.read_exact(&mut magic)?;
-                    let format = classify(&magic, legacy)?;
-                    space::require(&temp_dir, size, "the temporary archive")?;
-                    match format {
-                        Format::V3 => {
-                            // Checked before the prompt: bounded settings, enough memory.
-                            let header = encryption::V3Header::read(&mut *input)?;
-                            let secret = prompt(control, "Backup passphrase: ", piped)?;
-                            let authenticated = || control.authenticated();
-                            header.decrypt(input, size, &secret, authenticated, &mut zip)?;
-                            Ok(true)
-                        }
-                        Format::V2 => {
-                            let secret = prompt(control, "Backup passphrase: ", piped)?;
-                            let candidates = v2_candidates(&secret);
-                            let candidates = candidates.each_ref().map(|c| c.as_str());
-                            let authenticated = || control.authenticated();
-                            encryption::decrypt_with(
-                                input,
-                                size,
-                                &candidates,
-                                authenticated,
-                                &mut zip,
-                            )?;
-                            Ok(true)
-                        }
-                        Format::V1 => {
-                            if size > constants::LEGACY_MAX_PAYLOAD as u64 {
-                                return Err("Version 1 encrypted payload exceeds 64 MiB".into());
-                            }
-                            control.allow_for(size);
-                            let secret = prompt(control, "Backup passphrase: ", piped)?;
-                            let mut data = Vec::new();
-                            input.read_to_end(&mut data)?;
-                            zip.write_all(&encryption::decrypt_v1(&data, &secret)?)?;
-                            Ok(true)
-                        }
-                        Format::Legacy => {
-                            let limit =
-                                max_restore_bytes.unwrap_or(constants::LEGACY_MAX_PAYLOAD as u64);
-                            if size > limit {
-                                return Err("Legacy ZIP exceeds the restore byte limit".into());
-                            }
-                            control.allow_for(size);
-                            zip.write_all(&magic)?;
-                            io::copy(input, &mut zip)?;
-                            Ok(false)
-                        }
-                    }
-                })?;
+                backup::read_video(&file, &temp_dir, &options, &mut secrets, &mut zip, &ctx)?;
             zip.seek(SeekFrom::Start(0))?;
             let secret = (!authenticated && old_password)
                 .then(|| password("Legacy ZIP password: ", piped))
                 .transpose()?;
-            let limit = max_restore_bytes.unwrap_or(if authenticated {
-                u64::MAX
-            } else {
-                constants::LEGACY_MAX_EXPANDED
-            });
+            let (limit, entries) =
+                backup::restore_limits(authenticated, max_restore_bytes, max_entries);
             zip_utils::restore(
                 zip,
                 &output,
                 secret.as_ref().map(|p| p.as_str()),
                 limit,
                 !authenticated,
-                max_entries.unwrap_or(if authenticated {
-                    constants::MAX_ENTRIES
-                } else {
-                    constants::LEGACY_MAX_ENTRIES
-                }),
+                entries,
                 &ctx,
             )
         }
@@ -390,40 +328,6 @@ fn check_new_path(path: &Path, what: &str) -> Result<()> {
         return Err(format!("The folder {parent:?} for the {what} does not exist").into());
     }
     Ok(())
-}
-
-#[derive(Debug, PartialEq)]
-enum Format {
-    V3,
-    V2,
-    V1,
-    Legacy,
-}
-
-/// Identify the payload from its first eight bytes.
-fn classify(magic: &[u8; 8], legacy: bool) -> Result<Format> {
-    if magic == encryption::V3_MAGIC {
-        Ok(Format::V3)
-    } else if magic == encryption::MAGIC {
-        Ok(Format::V2)
-    } else if magic == encryption::V1_MAGIC {
-        Ok(Format::V1)
-    } else if !magic.starts_with(b"PK") {
-        Err(format!(
-            "Not a recognized backup, or the start of the video is too damaged to read \
-             (found \"{}\")",
-            magic.escape_ascii()
-        )
-        .into())
-    } else if legacy {
-        Ok(Format::Legacy)
-    } else {
-        Err(
-            "This is an unencrypted backup from version 0.2 or earlier. Restore it with \
-             --legacy into a new folder. Its contents are not authenticated."
-                .into(),
-        )
-    }
 }
 
 fn main() {
@@ -492,21 +396,5 @@ mod tests {
         check_temp_outside(temp.path(), &source)?;
         assert!(temp_folder(Some(temp.path().join("missing"))).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn classifies_backup_formats() {
-        assert_eq!(classify(b"YTSTORE3", false).unwrap(), Format::V3);
-        assert_eq!(classify(b"YTSTORE2", false).unwrap(), Format::V2);
-        assert_eq!(classify(b"YTSTORE1", false).unwrap(), Format::V1);
-        assert_eq!(
-            classify(b"PK\x03\x04\0\0\0\0", true).unwrap(),
-            Format::Legacy
-        );
-        let legacy = classify(b"PK\x03\x04\0\0\0\0", false).unwrap_err();
-        assert!(legacy.to_string().contains("--legacy"));
-        let damaged = classify(b"YTSTORE\xb2", true).unwrap_err();
-        assert!(damaged.to_string().contains("too damaged"), "{damaged}");
-        assert!(!damaged.to_string().contains("--legacy"));
     }
 }
