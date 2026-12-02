@@ -2,6 +2,7 @@ mod compress;
 mod constants;
 mod decompress;
 mod encryption;
+mod layout;
 mod process;
 mod rs;
 mod space;
