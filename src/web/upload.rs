@@ -39,7 +39,6 @@ pub struct Limits {
 
 /// An uploaded backup, ready to be encoded.
 pub struct Staged {
-    #[allow(dead_code)] // Encoded by backup jobs, next commit.
     pub archive: EncryptedReader,
     pub entries: usize,
     pub bytes: u64,

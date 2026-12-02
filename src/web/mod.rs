@@ -7,9 +7,10 @@
 
 mod assets;
 mod auth;
+mod jobs;
 mod upload;
 
-use crate::{backup, constants, ctx::CancelToken, space, Result};
+use crate::{backup, compress, constants, ctx::CancelToken, encryption, space, Result};
 use auth::{Auth, ConfigFile, Refused};
 use axum::{
     body::Body,
@@ -22,6 +23,7 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use jobs::{Job, Kind, Output};
 use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::json;
@@ -34,7 +36,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio_util::io::{StreamReader, SyncIoBridge};
+use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
+use zeroize::Zeroizing;
 
 pub use auth::set_password;
 
@@ -79,21 +82,99 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How long an upload waits for the backup that uses it.
+/// How long an upload waits for the job that uses it.
 const UPLOAD_KEPT: Duration = Duration::from_secs(3600);
+/// How long a finished restore keeps its files for download.
+const RESTORE_KEPT: Duration = Duration::from_secs(24 * 3600);
+/// How long a new backup video is kept for download.
+const VIDEO_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
 
 struct Pending {
-    #[allow(dead_code)] // Encoded by backup jobs, next commit.
     staged: upload::Staged,
     created: Instant,
+}
+
+/// An uploaded backup video waiting for its restore job. Its content is passphrase-encrypted
+/// (unless it is a version 0.2 backup); it is deleted when the job ends.
+struct PendingVideo {
+    path: PathBuf,
+    created: Instant,
+}
+
+impl Drop for PendingVideo {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 struct Inner {
     auth: Auth,
     hostname: String,
-    /// Encrypted temporary files go here.
+    /// Encrypted temporary files and uploaded videos go here.
     tmp: PathBuf,
+    /// New backup videos, under random names.
+    videos: PathBuf,
     uploads: Mutex<HashMap<String, Pending>>,
+    pending_videos: Mutex<HashMap<String, PendingVideo>>,
+    /// Newest first.
+    jobs: Mutex<Vec<Arc<Job>>>,
+}
+
+impl Inner {
+    fn job(&self, id: &str) -> Option<Arc<Job>> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|job| job.id == id)
+            .cloned()
+    }
+
+    fn busy(&self) -> bool {
+        self.jobs.lock().unwrap().iter().any(|job| job.running())
+    }
+
+    /// Drop expired uploads, restores and videos.
+    fn clean_up(&self) {
+        self.uploads
+            .lock()
+            .unwrap()
+            .retain(|_, pending| pending.created.elapsed() < UPLOAD_KEPT);
+        self.pending_videos
+            .lock()
+            .unwrap()
+            .retain(|_, pending| pending.created.elapsed() < UPLOAD_KEPT);
+        self.jobs.lock().unwrap().retain(|job| {
+            let keep = job.running()
+                || match job.kind {
+                    Kind::Backup => job.started.elapsed() < VIDEO_KEPT,
+                    Kind::Restore => job.started.elapsed() < RESTORE_KEPT,
+                };
+            if !keep {
+                remove_output(job);
+            }
+            keep
+        });
+        // Videos left by an earlier run.
+        if let Ok(entries) = fs::read_dir(&self.videos) {
+            for entry in entries.flatten() {
+                let old = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|time| time.elapsed().unwrap_or_default() > VIDEO_KEPT);
+                if old {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+/// Delete a job's video, or drop its restored archive.
+fn remove_output(job: &Job) {
+    if let Some(Output::Video { path, .. }) = job.output.lock().unwrap().take() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[derive(Clone)]
@@ -110,13 +191,23 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
         .map(|name| name.trim().to_owned())
         .unwrap_or_default();
     let tmp = state.join("tmp");
+    let videos = state.join("videos");
     private_dir(&tmp)?;
+    private_dir(&videos)?;
+    // Uploaded videos of a previous run are no longer needed.
+    for entry in fs::read_dir(&tmp)?.flatten() {
+        let _ = fs::remove_file(entry.path());
+    }
     let app = App(Arc::new(Inner {
         auth: Auth::new(config_path, config),
         hostname,
         tmp,
+        videos,
         uploads: Mutex::new(HashMap::new()),
+        pending_videos: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(Vec::new()),
     }));
+    app.0.clean_up();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -137,6 +228,16 @@ fn router(app: App) -> Router {
             post(upload_backup).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/uploads/{id}", axum::routing::delete(discard_upload))
+        .route("/api/backups", post(start_backup))
+        .route(
+            "/api/videos",
+            post(upload_video).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/restores", post(start_restore))
+        .route("/api/jobs", get(list_jobs))
+        .route("/api/jobs/{id}", axum::routing::delete(delete_job))
+        .route("/api/jobs/{id}/cancel", post(cancel_job))
+        .route("/api/jobs/{id}/download", get(download))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -146,6 +247,15 @@ async fn run(listen: SocketAddr, app: App) -> Result<()> {
         .await
         .map_err(|error| format!("Cannot listen on {listen}: {error}"))?;
     eprintln!("Web interface on http://{}", listener.local_addr()?);
+    let cleaner = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            tick.tick().await;
+            cleaner.0.clean_up();
+        }
+    });
+    let jobs = app.clone();
     let router = router(app);
     let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -174,6 +284,25 @@ async fn run(listen: SocketAddr, app: App) -> Result<()> {
         });
     }
     eprintln!("Stopping");
+    // Let running jobs stop cleanly (FFmpeg killed, partial videos removed).
+    let running: Vec<_> = jobs
+        .0
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|job| job.running())
+        .cloned()
+        .collect();
+    for job in &running {
+        job.cancel.cancel();
+    }
+    for _ in 0..100 {
+        if running.iter().all(|job| !job.running()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     Ok(())
 }
 
@@ -425,9 +554,315 @@ async fn discard_upload(State(app): State<App>, UrlPath(id): UrlPath<String>) ->
     Json(json!({ "discarded": true })).into_response()
 }
 
+#[derive(Deserialize)]
+struct BackupRequest {
+    upload: String,
+    passphrase: String,
+    #[serde(default = "default_resolution")]
+    resolution: String,
+    #[serde(default)]
+    dense: bool,
+    #[serde(default = "default_fps")]
+    fps: u32,
+}
+
+fn default_resolution() -> String {
+    "2160p".into()
+}
+
+fn default_fps() -> u32 {
+    30
+}
+
+/// Start encoding an uploaded backup.
+async fn start_backup(State(app): State<App>, Json(request): Json<BackupRequest>) -> Response {
+    let passphrase = Zeroizing::new(request.passphrase);
+    if passphrase.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "Enter a passphrase");
+    }
+    let Some(profile) = jobs::profile(&request.resolution, request.dense) else {
+        return error(StatusCode::BAD_REQUEST, "Unknown video size");
+    };
+    if !matches!(request.fps, 24 | 25 | 30) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Use 24, 25 or 30 frames per second",
+        );
+    }
+    if app.0.busy() {
+        return error(StatusCode::CONFLICT, "Another job is running");
+    }
+    let Some(pending) = app.0.uploads.lock().unwrap().remove(&request.upload) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "The upload has expired; upload the files again",
+        );
+    };
+    let staged = pending.staged;
+    let stream = encryption::v3_size(staged.archive.len()).unwrap_or(u64::MAX);
+    let video_size = compress::estimated_video_size(&profile, stream);
+    if let Err(problem) = space::require(&app.0.videos, video_size, "the video") {
+        return error(StatusCode::INSUFFICIENT_STORAGE, &problem.to_string());
+    }
+    let job = Job::new(random_id(), Kind::Backup, staged.name.clone());
+    app.0.jobs.lock().unwrap().insert(0, job.clone());
+    let video = app.0.videos.join(format!("{}.mp4", random_id()));
+    let options = backup::VideoOptions {
+        profile,
+        fps: request.fps,
+        audio: None,
+    };
+    let reply = job.summary();
+    tokio::task::spawn_blocking(move || {
+        job.run(|ctx| jobs::back_up(&job, staged.archive, options, passphrase, video, ctx));
+    });
+    Json(reply).into_response()
+}
+
+/// Receive a backup video to restore. It is stored as-is (its content is encrypted) until
+/// its restore job ends.
+async fn upload_video(State(app): State<App>, headers: HeaderMap, body: Body) -> Response {
+    let Some(length) = content_length(&headers) else {
+        return error(StatusCode::LENGTH_REQUIRED, "The upload has no length");
+    };
+    if let Err(problem) = space::require(&app.0.tmp, length, "the video") {
+        return error(StatusCode::INSUFFICIENT_STORAGE, &problem.to_string());
+    }
+    let id = random_id();
+    let pending = PendingVideo {
+        path: app.0.tmp.join(format!("{id}.video")),
+        created: Instant::now(),
+    };
+    let path = pending.path.clone();
+    let mut input = blocking_body(body);
+    let stored = tokio::task::spawn_blocking(move || -> io::Result<u64> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        io::copy(&mut io::Read::take(&mut input, length + 1), &mut file)
+    })
+    .await;
+    match stored {
+        Ok(Ok(size)) if size == length => {
+            app.0.clean_up();
+            app.0
+                .pending_videos
+                .lock()
+                .unwrap()
+                .insert(id.clone(), pending);
+            Json(json!({ "video": id })).into_response()
+        }
+        _ => error(StatusCode::BAD_REQUEST, "The video upload failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreRequest {
+    video: String,
+    /// The uploaded video's file name, for the download.
+    name: String,
+    passphrase: String,
+    #[serde(default)]
+    legacy: bool,
+    #[serde(default)]
+    zip_password: Option<String>,
+    #[serde(default)]
+    max_restore_bytes: Option<u64>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+}
+
+/// Start restoring an uploaded video.
+async fn start_restore(State(app): State<App>, Json(request): Json<RestoreRequest>) -> Response {
+    let passphrase = Zeroizing::new(request.passphrase);
+    let zip_password = request.zip_password.map(Zeroizing::new);
+    if passphrase.is_empty() && !request.legacy {
+        return error(StatusCode::BAD_REQUEST, "Enter the backup's passphrase");
+    }
+    if app.0.busy() {
+        return error(StatusCode::CONFLICT, "Another job is running");
+    }
+    let Some(video) = app.0.pending_videos.lock().unwrap().remove(&request.video) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "The video upload has expired; upload it again",
+        );
+    };
+    let stem = Path::new(&request.name)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "backup".into());
+    let job = Job::new(random_id(), Kind::Restore, format!("{stem}-restored"));
+    app.0.jobs.lock().unwrap().insert(0, job.clone());
+    let options = jobs::RestoreOptions {
+        passphrase,
+        legacy: request.legacy,
+        zip_password,
+        max_restore_bytes: request.max_restore_bytes,
+        max_entries: request.max_entries,
+    };
+    let tmp = app.0.tmp.clone();
+    let reply = job.summary();
+    tokio::task::spawn_blocking(move || {
+        job.run(|ctx| jobs::restore(&job, &video.path, &tmp, options, ctx));
+        drop(video);
+    });
+    Json(reply).into_response()
+}
+
+async fn list_jobs(State(app): State<App>) -> Response {
+    let jobs: Vec<_> = app
+        .0
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|job| job.summary())
+        .collect();
+    Json(json!({ "jobs": jobs, "busy": app.0.busy() })).into_response()
+}
+
+async fn cancel_job(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Response {
+    match app.0.job(&id) {
+        Some(job) => {
+            job.cancel.cancel();
+            Json(json!({ "cancelled": true })).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "No such job"),
+    }
+}
+
+async fn delete_job(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Response {
+    let Some(job) = app.0.job(&id) else {
+        return error(StatusCode::NOT_FOUND, "No such job");
+    };
+    if job.running() {
+        return error(StatusCode::CONFLICT, "Cancel the job first");
+    }
+    app.0.jobs.lock().unwrap().retain(|other| other.id != id);
+    remove_output(&job);
+    Json(json!({ "deleted": true })).into_response()
+}
+
+/// `attachment` with the name both as plain ASCII and percent-encoded UTF-8 (RFC 6266), so
+/// a restored file is never shown inside the page, and odd names can't break the header.
+fn attachment(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._- ".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"._-".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Download a finished job's video or restored files.
+async fn download(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Response {
+    let Some(job) = app.0.job(&id) else {
+        return error(StatusCode::NOT_FOUND, "No such job");
+    };
+    let (name, length, body) = {
+        let output = job.output.lock().unwrap();
+        let Some(output) = output.as_ref() else {
+            return error(StatusCode::NOT_FOUND, "Nothing to download yet");
+        };
+        let name = job.download_name(output);
+        match output {
+            Output::Video { path, size } => {
+                let path = path.clone();
+                (name, *size, Err(path))
+            }
+            Output::Archive { archive, single } => match archive.try_clone() {
+                Ok(archive) => {
+                    let length = single.as_ref().map_or(archive.len(), |single| single.size);
+                    (
+                        name,
+                        length,
+                        Ok((archive, single.as_ref().map(|s| s.index))),
+                    )
+                }
+                Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Download failed"),
+            },
+        }
+    };
+    let body = match body {
+        Err(path) => match tokio::fs::File::open(&path).await {
+            Ok(file) => Body::from_stream(ReaderStream::new(file)),
+            Err(_) => return error(StatusCode::NOT_FOUND, "The video is gone"),
+        },
+        Ok((archive, single)) => {
+            // Decrypt on a blocking thread, straight into the response.
+            let (reader, writer) = tokio::io::duplex(256 * 1024);
+            let mut writer = SyncIoBridge::new(writer);
+            tokio::task::spawn_blocking(move || {
+                // A failed or abandoned download just ends the response early.
+                let _ = (|| -> Result<()> {
+                    match single {
+                        Some(index) => {
+                            let mut zip = zip::ZipArchive::new(archive)?;
+                            let mut entry = zip.by_index(index)?;
+                            io::copy(&mut entry, &mut writer)?;
+                        }
+                        None => {
+                            let mut archive = archive;
+                            io::copy(&mut archive, &mut writer)?;
+                        }
+                    }
+                    Ok(())
+                })();
+            });
+            Body::from_stream(ReaderStream::new(reader))
+        }
+    };
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    if let Ok(value) = HeaderValue::from_str(&attachment(&name)) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_are_attachments_with_safe_names() {
+        assert_eq!(
+            attachment("report.pdf"),
+            "attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf"
+        );
+        let odd = attachment("a\"b\r\nSet-Cookie: x;é.html");
+        assert!(!odd.contains('\r') && !odd.contains('\n'));
+        assert!(
+            odd.contains("filename=\"a_b__Set-Cookie_ x__.html\""),
+            "{odd}"
+        );
+        assert!(odd.contains("%C3%A9.html"), "{odd}");
+    }
 
     #[test]
     fn only_this_machines_names_are_allowed() {

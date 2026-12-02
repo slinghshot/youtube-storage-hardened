@@ -116,7 +116,7 @@ const RECOMMENDED_PASSPHRASE: usize = 12;
 
 /// The warning for a new backup's passphrase, if it is short. The video may be public, so
 /// anyone can try to guess the passphrase offline.
-fn short_passphrase_warning(secret: &str) -> Option<ctx::Notice> {
+pub(crate) fn short_passphrase_notice(secret: &str) -> Option<ctx::Notice> {
     let length = secret.chars().count();
     (length < RECOMMENDED_PASSPHRASE).then_some(ctx::Notice::ShortPassphrase { length })
 }
@@ -246,7 +246,7 @@ fn run() -> Result<()> {
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
             }
-            if let Some(warning) = short_passphrase_warning(&secret) {
+            if let Some(warning) = short_passphrase_notice(&secret) {
                 ctx.notify(warning);
             }
             let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir, &ctx.cancel)?;
@@ -393,10 +393,10 @@ mod tests {
 
     #[test]
     fn warns_about_short_passphrases() {
-        assert!(short_passphrase_warning("eleven-char").is_some());
-        assert!(short_passphrase_warning("twelve-chars").is_none());
+        assert!(short_passphrase_notice("eleven-char").is_some());
+        assert!(short_passphrase_notice("twelve-chars").is_none());
         // Characters, not bytes: 11 two-byte characters are still short.
-        assert!(short_passphrase_warning(&"é".repeat(11)).is_some());
+        assert!(short_passphrase_notice(&"é".repeat(11)).is_some());
     }
 
     #[test]

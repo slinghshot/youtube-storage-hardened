@@ -135,6 +135,19 @@ impl EncryptedReader {
         self.len
     }
 
+    /// Another reader of the same file, starting at the beginning. Reads use positioned I/O,
+    /// so readers don't disturb each other.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            cipher: self.cipher.clone(),
+            len: self.len,
+            position: 0,
+            cached: None,
+            record: Zeroizing::new(Vec::with_capacity(RECORD)),
+        })
+    }
+
     /// Decrypt record `index` into the cache.
     fn load(&mut self, index: u64) -> io::Result<()> {
         if self.cached == Some(index) {
@@ -249,6 +262,10 @@ mod tests {
             reader.read_exact(&mut slice)?;
             assert!(slice == data[start..start + length]);
         }
+        let mut twin = reader.try_clone()?;
+        let mut head = vec![0; 1000];
+        twin.read_exact(&mut head)?;
+        assert_eq!(head, data[..1000]);
         assert_eq!(reader.seek(SeekFrom::End(-10))?, data.len() as u64 - 10);
         let mut tail = Vec::new();
         reader.read_to_end(&mut tail)?;

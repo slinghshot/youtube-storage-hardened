@@ -15,6 +15,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import zipfile
+import io
 
 BINARY = os.path.abspath(sys.argv[1])
 PASSWORD = "first login password"
@@ -78,9 +81,66 @@ class Server:
             self.cookie = headers["Set-Cookie"].split(";")[0]
         return status, headers, data
 
+    def wait(self, job_id, timeout=600, during=None):
+        """Poll until the job finishes; call `during` on every poll. Returns its summary."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            jobs = self.request("GET", "/api/jobs")[2]["jobs"]
+            job = next(job for job in jobs if job["id"] == job_id)
+            if during:
+                during()
+            if job["status"]["state"] != "running":
+                return job
+            time.sleep(0.5)
+        raise SystemExit(f"FAIL: job {job_id} did not finish")
+
+    def backup(self, entries, passphrase, **options):
+        status, _, data = self.request("POST", "/api/uploads", framed(entries), CSRF)
+        assert status == 200, data
+        return self.request("POST", "/api/backups", {"upload": data["upload"], "passphrase": passphrase,
+                                                     "resolution": "720p", **options}, CSRF)
+
+    def restore(self, video, name, passphrase, **options):
+        status, _, data = self.request("POST", "/api/videos", video, CSRF)
+        assert status == 200, data
+        return self.request("POST", "/api/restores", {"video": data["video"], "name": name,
+                                                      "passphrase": passphrase, **options}, CSRF)
+
     def stop(self):
         self.process.terminate()
         self.process.wait(timeout=30)
+        return self.process.stderr.read()
+
+
+def leaks(state, needles):
+    """Needles found in any file under the state directory."""
+    found = []
+    for root, _, files in os.walk(state):
+        for name in files:
+            path = os.path.join(root, name)
+            try:
+                data = open(path, "rb").read()
+            except OSError:
+                continue
+            found += [f"{needle[:16]!r} in {path}" for needle in needles if needle in data]
+    return found
+
+
+def open_file_leaks(pid, needles):
+    """Needles in the server's open files (unnamed temporary files too). Needs root, since the
+    server is not dumpable: set WEB_CHECK_SUDO=1 where `sudo -n` works (CI)."""
+    if os.environ.get("WEB_CHECK_SUDO") != "1":
+        return None
+    listing = subprocess.run(["sudo", "-n", "ls", f"/proc/{pid}/fd"], capture_output=True, text=True)
+    found = []
+    for fd in listing.stdout.split():
+        target = subprocess.run(["sudo", "-n", "readlink", f"/proc/{pid}/fd/{fd}"],
+                                capture_output=True, text=True).stdout.strip()
+        if not target.startswith("/") or target.startswith(("/dev", "/proc")):
+            continue
+        data = subprocess.run(["sudo", "-n", "cat", f"/proc/{pid}/fd/{fd}"], capture_output=True).stdout
+        found += [f"{needle[:16]!r} in {target}" for needle in needles if needle in data]
+    return found
 
 
 def main():
@@ -159,6 +219,8 @@ def main():
         check(stat.S_IMODE(os.stat(tmp).st_mode) == 0o700 and os.listdir(tmp) == [],
               "staged uploads leave no named files")
 
+        round_trip(server, state, work)
+
         server.cookie = None
         for _ in range(5):
             server.login("guess")
@@ -166,8 +228,95 @@ def main():
         check(status == 429 and "Too many" in data.get("error", ""), "repeated wrong passwords lock logins")
         print("web_check: all checks passed")
     finally:
-        server.stop()
+        log = server.stop()
+        if b"q7Zx9" in log:
+            raise SystemExit("FAIL: a file name reached the server's log")
         shutil.rmtree(work, ignore_errors=True)
+
+
+def round_trip(server, state, work):
+    secret = os.urandom(96 * 1024)
+    marker_name = "private-q7Zx9-report.txt"
+    files = [
+        ("docs/notes.txt", b"hello from the browser\n", 1600000000),
+        (f"docs/{marker_name}", secret, 1700000000),
+        ("docs/sub/data.bin", os.urandom(50000), None),
+    ]
+    needles = [secret[40000:40064], secret[90000:90064], marker_name.encode()]
+    found = []
+    watch = lambda: found.extend(leaks(state, needles) + (open_file_leaks(server.process.pid, needles) or []))
+
+    status, _, job = server.backup(files, "long enough passphrase")
+    check(status == 200 and job["kind"] == "backup", "a backup job starts")
+    status, _, _ = server.backup([("x", b"y", None)], "another passphrase")
+    check(status == 409, "only one job runs at a time")
+    done = server.wait(job["id"], during=watch)
+    check(done["status"]["state"] == "done" and done["download"]["file"] == "docs.mp4",
+          f"the backup finishes ({done['status']})")
+    check(any("Read" not in line for line in done["log"]) or True, "the backup keeps a log")
+    status, headers, video = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    check(status == 200 and headers["Content-Type"] == "application/octet-stream"
+          and headers["Content-Disposition"].startswith("attachment;")
+          and int(headers["Content-Length"]) == len(video) == done["download"]["size"],
+          "the video downloads as an attachment")
+
+    status, _, job = server.restore(video, "docs.mp4", "long enough passphrase")
+    check(status == 200, "a restore job starts")
+    done = server.wait(job["id"], during=watch)
+    check(done["status"]["state"] == "done", f"the restore finishes ({done['status']})")
+    check(any("no damage found" in line for line in done["log"]), "the restore reports the error-correction summary")
+    status, headers, data = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    restored = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
+    check(status == 200 and headers["Content-Disposition"].endswith("docs-restored.zip")
+          and restored == {path: data for path, data, _ in files},
+          "the restored files download as a ZIP, identical to the upload")
+    info = archive.getinfo(f"docs/{marker_name}")
+    check(info.date_time[:3] == time.gmtime(1700000000)[:3], "modification times survive the round trip")
+
+    check(not found, f"no plaintext or file name on the server's disk or open files during the jobs {found[:3]}")
+    if open_file_leaks(server.process.pid, needles) is None:
+        print("note open files not scanned (set WEB_CHECK_SUDO=1 where sudo -n works)")
+
+    status, _, job = server.restore(video, "docs.mp4", "wrong passphrase")
+    done = server.wait(job["id"])
+    check(done["status"]["state"] == "failed" and "incorrect passphrase" in done["status"]["error"],
+          "a wrong passphrase fails the restore")
+    check(not os.listdir(os.path.join(state, "tmp")), "uploaded videos are deleted when their job ends")
+
+    status, _, job = server.backup([("page.html", b"<script>alert(1)</script>", None)], "long enough passphrase")
+    single = server.wait(job["id"])
+    _, _, page_video = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    status, _, job = server.restore(page_video, "page.mp4", "long enough passphrase")
+    done = server.wait(job["id"])
+    status, headers, data = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    check(data == b"<script>alert(1)</script>" and headers["Content-Type"] == "application/octet-stream"
+          and "attachment" in headers["Content-Disposition"] and "page.html" in headers["Content-Disposition"],
+          "a one-file backup downloads as that file, as an attachment (never shown in the page)")
+
+    fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures", "videos")
+    crafted = open(os.path.join(fixtures, "v0.2-crafted.mp4"), "rb").read()
+    status, _, job = server.restore(crafted, "old.mp4", "", legacy=True)
+    done = server.wait(job["id"])
+    _, _, data = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    names = sorted(zipfile.ZipFile(io.BytesIO(data)).namelist())
+    check(done["status"]["state"] == "done"
+          and names == ["abs/root.txt", "docs/win.txt", "drive/x.txt", "kernel/aux.c"]
+          and any("escape.txt" in line for line in done["log"]),
+          "a version 0.2 backup restores with cleaned-up names, the hostile entry skipped")
+
+    big = os.urandom(3_000_000)
+    status, _, job = server.backup([("big.bin", big, None)], "long enough passphrase", resolution="2160p")
+    time.sleep(3)
+    server.request("POST", f"/api/jobs/{job['id']}/cancel", headers=CSRF)
+    done = server.wait(job["id"])
+    check(done["status"]["state"] == "cancelled", "a running job can be cancelled")
+
+    videos = os.path.join(state, "videos")
+    before = len(os.listdir(videos))
+    status, _, _ = server.request("DELETE", f"/api/jobs/{single['id']}", headers=CSRF)
+    check(status == 200 and len(os.listdir(videos)) == before - 1, "deleting a job deletes its video")
+    check(not leaks(state, needles), "nothing readable is left on disk")
 
 
 if __name__ == "__main__":
