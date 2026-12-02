@@ -175,23 +175,8 @@ pub fn encode(
         stall: Some(STALL),
     };
     let watchdog = Watchdog::start(child, limits, &CANCELLED);
-    let mut frames = FrameWriter {
-        output: stdin,
-        watchdog: &watchdog,
-        pixels: vec![0; WIDTH * HEIGHT],
-        bytes: [0; FRAME_BYTES],
-        used: 0,
-    };
-    let result = (|| -> Result<()> {
-        frames.write_all(&size.to_le_bytes())?;
-        frames.write_all(&fps.to_le_bytes())?;
-        write_payload(&mut frames)?;
-        if frames.used != 0 {
-            frames.bytes[frames.used..].fill(0);
-            frames.write_frame()?;
-        }
-        Ok(())
-    })();
+    let mut frames = FrameWriter::new(stdin, Some(&watchdog));
+    let result = write_stream(&mut frames, size, fps, write_payload);
     // Closing stdin tells FFmpeg the video is complete.
     drop(frames);
     let pipe_closed = result.as_ref().is_err_and(|error| {
@@ -234,15 +219,53 @@ pub fn encode(
     Ok(())
 }
 
+/// Write the 12-byte video header, then the payload, then pad the last frame.
+fn write_stream<W: Write>(
+    frames: &mut FrameWriter<W>,
+    size: u64,
+    fps: u32,
+    write_payload: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    frames.write_all(&size.to_le_bytes())?;
+    frames.write_all(&fps.to_le_bytes())?;
+    let before = frames.written;
+    write_payload(frames)?;
+    let written = frames.written - before;
+    if written != size {
+        return Err(format!(
+            "Internal error: the payload is {written} bytes, but the video header says {size}"
+        )
+        .into());
+    }
+    if frames.used != 0 {
+        frames.bytes[frames.used..].fill(0);
+        frames.write_frame()?;
+    }
+    Ok(())
+}
+
 struct FrameWriter<'a, W> {
     output: W,
-    watchdog: &'a Watchdog,
+    watchdog: Option<&'a Watchdog>,
     pixels: Vec<u8>,
     bytes: [u8; FRAME_BYTES],
     used: usize,
+    /// Bytes accepted so far, header included.
+    written: u64,
 }
 
-impl<W: Write> FrameWriter<'_, W> {
+impl<'a, W: Write> FrameWriter<'a, W> {
+    fn new(output: W, watchdog: Option<&'a Watchdog>) -> Self {
+        Self {
+            output,
+            watchdog,
+            pixels: vec![0; WIDTH * HEIGHT],
+            bytes: [0; FRAME_BYTES],
+            used: 0,
+            written: 0,
+        }
+    }
+
     fn write_frame(&mut self) -> io::Result<()> {
         for (y, rows) in self.pixels.chunks_exact_mut(WIDTH * BLOCK).enumerate() {
             let (row, rest) = rows.split_at_mut(WIDTH);
@@ -256,7 +279,9 @@ impl<W: Write> FrameWriter<'_, W> {
             }
         }
         self.output.write_all(&self.pixels)?;
-        self.watchdog.progress();
+        if let Some(watchdog) = self.watchdog {
+            watchdog.progress();
+        }
         Ok(())
     }
 }
@@ -266,6 +291,7 @@ impl<W: Write> Write for FrameWriter<'_, W> {
         let count = input.len().min(FRAME_BYTES - self.used);
         self.bytes[self.used..self.used + count].copy_from_slice(&input[..count]);
         self.used += count;
+        self.written += count as u64;
         if self.used == FRAME_BYTES {
             self.write_frame()?;
             self.used = 0;
@@ -275,5 +301,31 @@ impl<W: Write> Write for FrameWriter<'_, W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.output.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(size: u64, actual: usize) -> Result<Vec<u8>> {
+        let mut frames = FrameWriter::new(Vec::new(), None);
+        write_stream(&mut frames, size, 30, |output| {
+            output.write_all(&vec![0xa5; actual])?;
+            Ok(())
+        })?;
+        Ok(frames.output)
+    }
+
+    #[test]
+    fn payload_must_match_the_header_size() -> Result<()> {
+        // 12 header bytes + 7,200 payload bytes need two frames.
+        let video = stream(FRAME_BYTES as u64, FRAME_BYTES)?;
+        assert_eq!(video.len(), 2 * WIDTH * HEIGHT);
+        for actual in [FRAME_BYTES - 1, FRAME_BYTES + 1] {
+            let error = stream(FRAME_BYTES as u64, actual).unwrap_err().to_string();
+            assert!(error.contains("header says"), "{error}");
+        }
+        Ok(())
     }
 }
