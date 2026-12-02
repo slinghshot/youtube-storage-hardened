@@ -88,7 +88,6 @@ pub enum Notice {
     /// A new backup's passphrase is short.
     ShortPassphrase { length: usize },
     /// A line FFmpeg or ffprobe printed.
-    #[allow(dead_code)] // Sent once child stderr is captured (next commit).
     Tool(String),
 }
 

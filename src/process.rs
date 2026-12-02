@@ -2,7 +2,7 @@
 //! cancellation, and whether the child exited on its own or was killed. Also the CLI's
 //! Ctrl-C handling.
 
-use crate::ctx::CancelToken;
+use crate::ctx::{CancelToken, Ctx, Notice};
 use std::{
     io,
     process::{Child, ExitStatus},
@@ -67,6 +67,49 @@ impl<R: io::Read> io::Read for CancelReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.1.check()?;
         self.0.read(buffer)
+    }
+}
+
+/// How much of a child's stderr is kept: the end, where the reason for a failure is.
+const STDERR_KEPT: usize = 64 * 1024;
+
+/// Collects what a child prints on stderr, so it reaches the operation's notices (the CLI
+/// prints them; the web interface keeps them in the job's log, never the server's).
+pub struct Stderr(Option<JoinHandle<Vec<u8>>>);
+
+impl Stderr {
+    /// Start reading the child's stderr, which must have been piped.
+    pub fn capture(child: &mut Child) -> Self {
+        Self(child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut kept = Vec::new();
+                let mut buffer = [0; 8192];
+                while let Ok(count) = io::Read::read(&mut pipe, &mut buffer) {
+                    if count == 0 {
+                        break;
+                    }
+                    kept.extend_from_slice(&buffer[..count]);
+                    if kept.len() > 2 * STDERR_KEPT {
+                        kept.drain(..kept.len() - STDERR_KEPT);
+                    }
+                }
+                let start = kept.len().saturating_sub(STDERR_KEPT);
+                kept.split_off(start)
+            })
+        }))
+    }
+
+    /// Hand each line to the operation's notices. Call once the child has exited.
+    pub fn report(mut self, ctx: &Ctx) {
+        let Some(thread) = self.0.take() else {
+            return;
+        };
+        let text = thread.join().unwrap_or_default();
+        for line in String::from_utf8_lossy(&text).lines() {
+            if !line.trim().is_empty() {
+                ctx.notify(Notice::Tool(line.to_owned()));
+            }
+        }
     }
 }
 

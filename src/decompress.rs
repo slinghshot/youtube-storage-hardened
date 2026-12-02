@@ -4,7 +4,7 @@ use crate::{
     frames::{Detector, Sampler, Y4m, MAX_PIXELS},
     layout::Stats,
     layout::{Damage, Decoder, Profile, PROFILES},
-    process::{Limits, Outcome, Watchdog},
+    process::{Limits, Outcome, Stderr, Watchdog},
     space, Result,
 };
 use std::{
@@ -287,9 +287,11 @@ where
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     let stdout = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+    // Reported only for a v3 video: otherwise the older decoder runs FFmpeg again.
+    let stderr = Stderr::capture(&mut child);
     let cap = cap_secs.map(|secs| Duration::from_secs(u64::from(secs)));
     let first = cap.map_or(BEFORE_AUTHENTICATION, |cap| cap.min(BEFORE_AUTHENTICATION));
     let limits = Limits {
@@ -354,6 +356,7 @@ where
     let error = match result {
         Ok(result) => {
             watchdog.abort()?;
+            stderr.report(ctx);
             ctx.notify(repair_notice(&profile, frames, &stats));
             return Ok(Ok(result));
         }
@@ -364,6 +367,7 @@ where
     } else {
         watchdog.abort()?
     };
+    stderr.report(ctx);
     Err(match outcome {
         Outcome::TimedOut => timed_out(deadline, cap),
         Outcome::Stalled => format!(
@@ -453,8 +457,10 @@ fn decode_v2<T>(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().unwrap();
+    let stderr = Stderr::capture(&mut child);
     let cap = cap_secs.map(|secs| Duration::from_secs(u64::from(secs)));
     let first = cap.map_or(BEFORE_AUTHENTICATION, |cap| cap.min(BEFORE_AUTHENTICATION));
     let limits = Limits {
@@ -525,6 +531,7 @@ fn decode_v2<T>(
         Ok(archive) => {
             drop(stdout);
             watchdog.abort()?;
+            stderr.report(ctx);
             return Ok(archive);
         }
         Err(error) => error,
@@ -536,6 +543,7 @@ fn decode_v2<T>(
         drop(stdout);
         watchdog.abort()?
     };
+    stderr.report(ctx);
     let error: Box<dyn std::error::Error> = match outcome {
         Outcome::TimedOut => timed_out(deadline, cap),
         Outcome::Stalled => format!(

@@ -2,7 +2,7 @@ use crate::{
     ctx::Ctx,
     frames,
     layout::{self, Profile},
-    process::{Limits, Outcome, Watchdog},
+    process::{Limits, Outcome, Stderr, Watchdog},
     Result,
 };
 use rand::{rngs::OsRng, RngCore};
@@ -65,8 +65,10 @@ pub fn probe_soundtrack(audio: &Path, ctx: &Ctx) -> Result<()> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().unwrap();
+    let stderr = Stderr::capture(&mut child);
     let limits = Limits {
         total: Some(Duration::from_secs(10)),
         stall: None,
@@ -75,7 +77,9 @@ pub fn probe_soundtrack(audio: &Path, ctx: &Ctx) -> Result<()> {
     let mut samples = Vec::new();
     let read = io::Read::read_to_end(&mut stdout, &mut samples);
     drop(stdout);
-    match watchdog.finish(Duration::from_secs(5))? {
+    let outcome = watchdog.finish(Duration::from_secs(5))?;
+    stderr.report(ctx);
+    match outcome {
         Outcome::Exited(status) if status.success() => {}
         Outcome::Exited(_) => {
             return Err(format!(
@@ -197,8 +201,10 @@ pub fn encode(
         ])
         .arg(temp.path().canonicalize()?)
         .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     let stdin = child.stdin.take().unwrap();
+    let stderr = Stderr::capture(&mut child);
     let limits = Limits {
         total: None,
         stall: Some(STALL),
@@ -227,11 +233,12 @@ pub fn encode(
     let outcome = if result.is_ok() {
         watchdog.finish(EXIT_GRACE)?
     } else if pipe_closed {
-        // FFmpeg stopped reading; its exit status (and stderr above) explain why.
+        // FFmpeg stopped reading; its exit status (and its messages) explain why.
         watchdog.finish(Duration::from_secs(10))?
     } else {
         watchdog.abort()?
     };
+    stderr.report(ctx);
     match (result, outcome) {
         (_, Outcome::Cancelled) => return Err("Cancelled".into()),
         (_, Outcome::Stalled) => {
