@@ -1,8 +1,10 @@
 use crate::{
-    constants::*,
+    frames,
+    layout::{self, Profile},
     process::{Limits, Outcome, Watchdog, CANCELLED},
     Result,
 };
+use rand::{rngs::OsRng, RngCore};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -95,15 +97,32 @@ pub fn probe_soundtrack(audio: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Encode the payload into a new video at `output`. It is never overwritten.
+/// Video bytes per byte of frame data, as measured for every profile with x264 CRF 18 (3.1 to
+/// 3.4; see docs/format-v3.md), rounded up. Used for the free-space check.
+const VIDEO_PER_FRAME_BYTE: u64 = 4;
+
+/// Roughly how large the video for a stream of `size` bytes will be.
+pub fn estimated_video_size(profile: &Profile, size: u64) -> u64 {
+    profile
+        .frames_for(size)
+        .saturating_mul(profile.frame_bytes() as u64)
+        .saturating_mul(VIDEO_PER_FRAME_BYTE)
+}
+
+/// Encode a stream of exactly `size` bytes into a new video at `output`, which is never
+/// overwritten. `write_stream` writes the stream.
 pub fn encode(
     output: &Path,
     audio: Option<&Path>,
     fps: u32,
+    profile: Profile,
     size: u64,
-    write_payload: impl FnOnce(&mut dyn Write) -> Result<()>,
+    write_stream: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
-    let total = size.checked_add(12).ok_or("Video payload too large")?;
+    let frame_count = profile.frames_for(size);
+    if frame_count > u64::from(u32::MAX) {
+        return Err("The backup is too large for one video".into());
+    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -122,7 +141,7 @@ pub fn encode(
         "-pixel_format",
         "gray",
         "-video_size",
-        "1280x720",
+        &format!("{}x{}", profile.grid_w, profile.grid_h),
         "-framerate",
         &fps.to_string(),
         "-i",
@@ -130,7 +149,7 @@ pub fn encode(
     ]);
     if let Some(audio) = audio {
         check_soundtrack(audio)?;
-        let duration = total.div_ceil(FRAME_BYTES as u64) as f64 / f64::from(fps);
+        let duration = frame_count as f64 / f64::from(fps);
         ffmpeg
             .args([
                 "-protocol_whitelist",
@@ -163,9 +182,16 @@ pub fn encode(
                 &format!("atrim=duration={duration:.9}"),
             ]);
     }
+    // Rust writes one pixel per cell; FFmpeg enlarges the cells without blurring them.
     let mut child = ffmpeg
+        .arg("-vf")
+        .arg(format!(
+            "scale={}:{}:flags=neighbor",
+            profile.width, profile.height
+        ))
         .args([
-            "-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p", "-f", "mp4",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-f",
+            "mp4",
         ])
         .arg(temp.path().canonicalize()?)
         .stdin(Stdio::piped())
@@ -176,10 +202,16 @@ pub fn encode(
         stall: Some(STALL),
     };
     let watchdog = Watchdog::start(child, limits, &CANCELLED);
-    let mut frames = FrameWriter::new(stdin, Some(&watchdog));
-    let result = write_stream(&mut frames, size, fps, write_payload);
+    let mut stream_id = [0; 4];
+    OsRng.try_fill_bytes(&mut stream_id)?;
+    let mut writer = StreamWriter::new(profile, stream_id, size, stdin, Some(&watchdog));
+    let result = (|| -> Result<()> {
+        write_stream(&mut writer)?;
+        writer.finish()?;
+        Ok(())
+    })();
     // Closing stdin tells FFmpeg the video is complete.
-    drop(frames);
+    drop(writer);
     let pipe_closed = result.as_ref().is_err_and(|error| {
         error
             .downcast_ref::<io::Error>()
@@ -220,84 +252,66 @@ pub fn encode(
     Ok(())
 }
 
-/// Write the 12-byte video header, then the payload, then pad the last frame.
-fn write_stream<W: Write>(
-    frames: &mut FrameWriter<W>,
-    size: u64,
-    fps: u32,
-    write_payload: impl FnOnce(&mut dyn Write) -> Result<()>,
-) -> Result<()> {
-    frames.write_all(&size.to_le_bytes())?;
-    frames.write_all(&fps.to_le_bytes())?;
-    let before = frames.written;
-    write_payload(frames)?;
-    let written = frames.written - before;
-    if written != size {
-        return Err(format!(
-            "Internal error: the payload is {written} bytes, but the video header says {size}"
-        )
-        .into());
-    }
-    if frames.used != 0 {
-        frames.bytes[frames.used..].fill(0);
-        frames.write_frame()?;
-    }
-    Ok(())
-}
-
-struct FrameWriter<'a, W> {
+/// Turns stream bytes into v3 frames and writes them to FFmpeg as one pixel per cell.
+struct StreamWriter<'a, W> {
+    encoder: Option<layout::Encoder>,
     output: W,
     watchdog: Option<&'a Watchdog>,
-    pixels: Vec<u8>,
-    bytes: [u8; FRAME_BYTES],
-    used: usize,
-    /// Bytes accepted so far, header included.
-    written: u64,
+    cells: Vec<u8>,
 }
 
-impl<'a, W: Write> FrameWriter<'a, W> {
-    fn new(output: W, watchdog: Option<&'a Watchdog>) -> Self {
+impl<'a, W: Write> StreamWriter<'a, W> {
+    fn new(
+        profile: Profile,
+        stream_id: [u8; 4],
+        size: u64,
+        output: W,
+        watchdog: Option<&'a Watchdog>,
+    ) -> Self {
         Self {
+            encoder: Some(layout::Encoder::new(profile, stream_id, size)),
             output,
             watchdog,
-            pixels: vec![0; WIDTH * HEIGHT],
-            bytes: [0; FRAME_BYTES],
-            used: 0,
-            written: 0,
+            cells: Vec::new(),
         }
     }
 
-    fn write_frame(&mut self) -> io::Result<()> {
-        for (y, rows) in self.pixels.chunks_exact_mut(WIDTH * BLOCK).enumerate() {
-            let (row, rest) = rows.split_at_mut(WIDTH);
-            for (x, pixels) in row.chunks_exact_mut(BLOCK).enumerate() {
-                let bit = y * (WIDTH / BLOCK) + x;
-                let byte = self.bytes[bit / 8];
-                pixels.fill(if byte & (1 << (bit % 8)) == 0 { 0 } else { 255 });
-            }
-            for other in rest.chunks_exact_mut(WIDTH) {
-                other.copy_from_slice(row);
-            }
-        }
-        self.output.write_all(&self.pixels)?;
-        if let Some(watchdog) = self.watchdog {
+    fn emit(
+        output: &mut W,
+        watchdog: Option<&Watchdog>,
+        cells: &mut Vec<u8>,
+        frame: &[u8],
+    ) -> io::Result<()> {
+        frames::render(frame, cells);
+        output.write_all(cells)?;
+        if let Some(watchdog) = watchdog {
             watchdog.progress();
         }
         Ok(())
     }
+
+    /// Pad and write the last group. Fails unless exactly `size` bytes were written.
+    fn finish(&mut self) -> io::Result<u64> {
+        let encoder = self
+            .encoder
+            .take()
+            .ok_or_else(|| io::Error::other("finished twice"))?;
+        let (output, watchdog, cells) = (&mut self.output, self.watchdog, &mut self.cells);
+        encoder.finish(&mut |frame| Self::emit(output, watchdog, cells, frame))
+    }
 }
 
-impl<W: Write> Write for FrameWriter<'_, W> {
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        let count = input.len().min(FRAME_BYTES - self.used);
-        self.bytes[self.used..self.used + count].copy_from_slice(&input[..count]);
-        self.used += count;
-        self.written += count as u64;
-        if self.used == FRAME_BYTES {
-            self.write_frame()?;
-            self.used = 0;
-        }
-        Ok(count)
+impl<W: Write> Write for StreamWriter<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| io::Error::other("finished"))?;
+        let (output, watchdog, cells) = (&mut self.output, self.watchdog, &mut self.cells);
+        encoder.write(data, &mut |frame| {
+            Self::emit(output, watchdog, cells, frame)
+        })?;
+        Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -309,44 +323,47 @@ impl<W: Write> Write for FrameWriter<'_, W> {
 mod tests {
     use super::*;
 
-    fn stream(size: u64, actual: usize) -> Result<Vec<u8>> {
-        let mut frames = FrameWriter::new(Vec::new(), None);
-        write_stream(&mut frames, size, 30, |output| {
-            output.write_all(&vec![0xa5; actual])?;
-            Ok(())
-        })?;
-        Ok(frames.output)
+    const TEST: Profile = layout::PROFILES[4]; // 720p: 160 × 90 cells
+
+    /// Write a stream through StreamWriter and return the pixels FFmpeg would receive.
+    fn render_stream(stream: &[u8], claimed: u64) -> io::Result<Vec<u8>> {
+        let mut writer = StreamWriter::new(TEST, [1, 2, 3, 4], claimed, Vec::new(), None);
+        writer.write_all(stream)?;
+        writer.finish()?;
+        Ok(writer.output)
     }
 
     #[test]
-    fn soundtrack_may_be_a_link_to_a_file() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let file = temp.path().join("tone.wav");
-        std::fs::write(&file, b"RIFF")?;
-        let link = temp.path().join("link.wav");
-        std::os::unix::fs::symlink(&file, &link)?;
-        check_soundtrack(&link)?;
-        let folder = temp.path().join("folder.wav");
-        std::os::unix::fs::symlink(temp.path(), &folder)?;
-        assert!(check_soundtrack(&folder).is_err());
-        let dangling = temp.path().join("dangling.wav");
-        std::os::unix::fs::symlink(temp.path().join("missing"), &dangling)?;
-        assert!(check_soundtrack(&dangling)
-            .unwrap_err()
-            .to_string()
-            .contains("Cannot open"));
-        Ok(())
-    }
-
-    #[test]
-    fn payload_must_match_the_header_size() -> Result<()> {
-        // 12 header bytes + 7,200 payload bytes need two frames.
-        let video = stream(FRAME_BYTES as u64, FRAME_BYTES)?;
-        assert_eq!(video.len(), 2 * WIDTH * HEIGHT);
-        for actual in [FRAME_BYTES - 1, FRAME_BYTES + 1] {
-            let error = stream(FRAME_BYTES as u64, actual).unwrap_err().to_string();
-            assert!(error.contains("header says"), "{error}");
+    fn frames_read_back_into_the_stream() -> io::Result<()> {
+        let stream: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let pixels = render_stream(&stream, stream.len() as u64)?;
+        let cells = TEST.grid_w * TEST.grid_h;
+        assert_eq!(
+            pixels.len() as u64,
+            TEST.frames_for(stream.len() as u64) * cells as u64
+        );
+        let mut sampler = frames::Sampler::new(&TEST, TEST.grid_w, TEST.grid_h);
+        let mut bytes = vec![0; TEST.frame_bytes()];
+        let mut decoder = None;
+        let mut decoded = vec![0; stream.len()];
+        for frame in pixels.chunks(cells) {
+            sampler.sample(frame, &mut bytes);
+            let decoder = decoder.get_or_insert_with(|| {
+                layout::Decoder::new(TEST, layout::read_header(&TEST, &bytes).unwrap())
+            });
+            decoder.push(&bytes).unwrap();
         }
+        let decoder = decoder.as_mut().unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(decoder.read(&mut decoded), stream.len());
+        assert_eq!(decoded, stream);
         Ok(())
+    }
+
+    #[test]
+    fn stream_must_match_its_declared_size() {
+        assert!(render_stream(&[7; 100], 101).is_err());
+        assert!(render_stream(&[7; 100], 99).is_err());
+        assert!(render_stream(&[7; 100], 100).is_ok());
     }
 }

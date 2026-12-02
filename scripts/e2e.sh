@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end checks for a built binary with FFmpeg on PATH (Linux or macOS):
-# round trips, soundtrack handling, early refusals and cancellation.
+# End-to-end checks for a built binary with FFmpeg on PATH (Linux):
+# round trips, error correction, soundtrack handling, early refusals and cancellation.
 #
 # Usage: scripts/e2e.sh path/to/youtube-storage
 set -euo pipefail
@@ -42,6 +42,30 @@ expect_failure "incorrect passphrase" wrong decompress --file docs.mp4 --output 
 echo "Piped trailing newline"
 echo e2e-pass | "$bin" --passphrase-stdin decompress --file docs.mp4 --output newline
 diff -r src/docs newline/docs || fail "newline restore differs"
+
+echo "Error correction: a lossy re-encode"
+head -c 200000 /dev/urandom >ec.bin
+run e2e-pass compress --file ec.bin --resolution 720p --output ec.mp4 2>/dev/null
+ffmpeg -nostdin -v error -i ec.mp4 -c:v libvpx-vp9 -deadline good -cpu-used 5 -row-mt 1 \
+    -b:v 1500k ec-vp9.webm
+run e2e-pass decompress --file ec-vp9.webm --output ec-vp9 2>err.txt || fail "$(cat err.txt)"
+cmp ec.bin ec-vp9/ec.bin || fail "re-encoded backup differs"
+
+echo "Error correction: lost and repeated frames"
+# Frames 40 and 41 are lost; 100 and 101 appear twice.
+ffmpeg -nostdin -v error -i ec.mp4 -filter_complex \
+    "[0:v]trim=end_frame=40,setpts=PTS-STARTPTS[a];
+     [0:v]trim=start_frame=42:end_frame=102,setpts=PTS-STARTPTS[b];
+     [0:v]trim=start_frame=100,setpts=PTS-STARTPTS[c];
+     [a][b][c]concat=n=3:v=1[out]" -map "[out]" -c:v libx264 -qp 0 ec-frames.mkv
+run e2e-pass decompress --file ec-frames.mkv --output ec-frames 2>err.txt || fail "$(cat err.txt)"
+cmp ec.bin ec-frames/ec.bin || fail "backup with lost frames differs"
+grep -q "rebuilt 2 missing" err.txt || fail "unexpected summary: $(cat err.txt)"
+
+echo "Error correction: a truncated download is reported as one"
+ffmpeg -nostdin -v error -i ec.mp4 -frames:v 70 -c copy ec-short.mp4
+expect_failure "ended after 70 frames" e2e-pass decompress --file ec-short.mp4 --output short
+[ ! -e short ] || fail "a failed restore left output behind"
 
 echo "Soundtrack"
 ffmpeg -nostdin -v error -f lavfi -i "sine=duration=2" tone.wav

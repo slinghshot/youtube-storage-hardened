@@ -11,6 +11,14 @@ from tkinter import filedialog, messagebox, ttk
 
 # Seconds to wait for a cancelled command to clean up before killing it outright.
 CANCEL_GRACE = 15
+# Video sizes offered when creating a backup, and the arguments for each. 4K survives
+# YouTube's re-encoding best: it gets the highest bitrates, and lower versions still decode.
+VIDEO_SIZES = {
+    "4K (most robust)": ["--resolution", "2160p"],
+    "4K dense (4× the data, less margin)": ["--resolution", "2160p", "--dense"],
+    "1080p": ["--resolution", "1080p"],
+    "720p": ["--resolution", "720p"],
+}
 # Shorter passphrases need confirmation when creating a backup (the CLI warns below this).
 RECOMMENDED_PASSPHRASE = 12
 
@@ -93,6 +101,7 @@ class BackupForm(ttk.Frame):
         self.output = tk.StringVar()
         self.audio = tk.StringVar()
         self.temp = tk.StringVar()
+        self.size = tk.StringVar(value=next(iter(VIDEO_SIZES)))
         self.secret = tk.StringVar()
         self.confirm = tk.StringVar()
         self.field(0, "Source" if create else "Backup video", self.source)
@@ -106,13 +115,16 @@ class BackupForm(ttk.Frame):
         if create:
             self.field(2, "Soundtrack (optional)", self.audio)
             ttk.Button(self, text="Choose…", command=self.pick_audio).grid(row=2, column=2, sticky="w", padx=8)
-        self.field(3, "Temporary folder (optional)", self.temp)
-        ttk.Button(self, text="Choose…", command=self.pick_temp).grid(row=3, column=2, sticky="w", padx=8)
-        self.field(4, "Passphrase", self.secret, masked=True)
+            ttk.Label(self, text="Video size").grid(row=3, column=0, sticky="w", padx=(0, 14), pady=7)
+            ttk.Combobox(self, textvariable=self.size, values=list(VIDEO_SIZES), state="readonly",
+                         width=40).grid(row=3, column=1, sticky="w", pady=7)
+        self.field(4, "Temporary folder (optional)", self.temp)
+        ttk.Button(self, text="Choose…", command=self.pick_temp).grid(row=4, column=2, sticky="w", padx=8)
+        self.field(5, "Passphrase", self.secret, masked=True)
         if create:
-            self.field(5, "Confirm passphrase", self.confirm, masked=True)
+            self.field(6, "Confirm passphrase", self.confirm, masked=True)
         self.action = ttk.Button(self, text="Create backup" if create else "Restore files", command=self.submit)
-        self.action.grid(row=6, column=1, sticky="w", pady=(16, 0))
+        self.action.grid(row=7, column=1, sticky="w", pady=(16, 0))
 
     def field(self, row, title, variable, masked=False):
         ttk.Label(self, text=title).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=7)
@@ -175,6 +187,8 @@ class BackupForm(ttk.Frame):
             return
         args = ["compress" if self.create else "decompress", "--file", self.source.get(),
                 "--output", self.output.get(), "--passphrase-stdin"]
+        if self.create:
+            args.extend(VIDEO_SIZES[self.size.get()])
         if self.create and self.audio.get():
             args.extend(["--audio", self.audio.get()])
         if self.temp.get():

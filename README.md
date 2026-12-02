@@ -1,6 +1,6 @@
 # YouTube Storage
 
-This Rust CLI encodes a file or folder into high-contrast video frames. Upload and download are manual. Platform re-encoding can corrupt a backup (see [Will a backup survive the upload?](#will-a-backup-survive-the-upload)), so verify that a downloaded copy restores before relying on it.
+This Rust CLI encodes a file or folder into encrypted, error-corrected black-and-white video frames meant to survive a video platform's re-encoding. Upload and download are manual. Local tests can't prove that a platform will keep a backup intact (see [Will a backup survive the upload?](#will-a-backup-survive-the-upload)), so verify that a downloaded copy restores before relying on it.
 
 ## Build
 
@@ -14,7 +14,7 @@ cargo build --release --locked
 
 Open the built executable with no arguments to launch the desktop interface. The GUI requires Python 3 with Tk and FFmpeg on PATH. It runs `python3`. Without a desktop session, running the binary with no arguments prints help. CLI commands require only the binary and FFmpeg at runtime.
 
-In **Create backup**, choose a file or folder, the output MP4, and optionally a local soundtrack. Enter and confirm your passphrase, then select **Create backup**. In **Restore backup**, choose the video and the parent directory for the new restore folder. You can edit the suggested folder name before selecting **Restore files**. Both tabs accept an optional temporary folder (see [Disk space and temporary files](#disk-space-and-temporary-files)). **Cancel** stops a running job and removes its partial output. The GUI supports passphrase-encrypted backups. Use the CLI for legacy ZIP recovery or custom restore limits.
+In **Create backup**, choose a file or folder, the output MP4, optionally a local soundtrack, and the video size (4K unless you have a reason to change it). Enter and confirm your passphrase, then select **Create backup**. In **Restore backup**, choose the video and the parent directory for the new restore folder. You can edit the suggested folder name before selecting **Restore files**. Both tabs accept an optional temporary folder (see [Disk space and temporary files](#disk-space-and-temporary-files)). **Cancel** stops a running job and removes its partial output. The GUI supports passphrase-encrypted backups. Use the CLI for legacy ZIP recovery or custom restore limits.
 
 ## Create and restore a backup
 
@@ -29,17 +29,17 @@ To select a destination and include a soundtrack, use:
 youtube-storage compress --file ./documents --audio ./narration.wav --output ./videos/backup.mp4
 ```
 
+`--resolution 2160p` (the default), `1080p` or `720p` sets the video size, and `--dense` packs 4 times as much data into each frame with much less margin against re-encoding. `--fps` is 24, 25 or 30 (the default). See [Will a backup survive the upload?](#will-a-backup-survive-the-upload) for how much each holds.
+
 The soundtrack is audible to anyone who can play the video, without the backup passphrase. FFmpeg loops or trims it to the video duration and encodes it as AAC. WAV, MP3, FLAC, M4A, AAC and Ogg inputs with at least 0.1 seconds of audio are supported. Omit `--audio` for a video-only backup.
 
-Compression prompts for a passphrase twice on the terminal. It encrypts the complete ZIP, including entry names, using Argon2id with a fresh random salt and chunked AES-256-GCM. The authentication tags bind each chunk to its position and the complete payload length. Use at least 12 characters, for example several random words: anyone who downloads the video can try to guess the passphrase offline, so shorter ones get a warning (the GUI asks before continuing). Keep the passphrase in a password manager. Restore verifies authentication before creating output files. The MP4 basename, video length, and the exact size of the encrypted archive remain visible. Compression refuses to overwrite an existing video, and both commands check their output paths before asking for the passphrase. Press Ctrl-C to cancel. The partial video or restore folder is removed.
+Compression prompts for a passphrase twice on the terminal. It encrypts the complete ZIP, including entry names, using Argon2id (512 MiB, 3 passes, so restoring needs about 512 MiB of free memory) with a fresh random salt and chunked AES-256-GCM. The key settings are stored in the video, so later versions can strengthen them without breaking old backups. The authentication tags bind each chunk to its position and the complete payload length. Use at least 12 characters, for example several random words: anyone who downloads the video can try to guess the passphrase offline, so shorter ones get a warning (the GUI asks before continuing). Keep the passphrase in a password manager. Restore verifies authentication before creating output files. The MP4 basename, video length, and the exact size of the encrypted archive remain visible. Compression refuses to overwrite an existing video, and both commands check their output paths before asking for the passphrase. Press Ctrl-C to cancel. The partial video or restore folder is removed.
 
 Choose a trusted output parent directory and a new destination name. The restore root is owner-only. Files are created with mode 0600, or 0700 if the owner could execute them, and get back their modification times, as do folders. Older backups restore with mode 0600 and the restore time. Backups support regular files and folders with any name Linux allows, as long as it is valid UTF-8 and has no backslash (ZIP tools read a backslash as a folder separator). The error names the file to rename or move. Links and special files (sockets, pipes, devices) are skipped with a warning that lists them, and links are never followed. Avoid modifying the source tree during compression.
 
 New backups use ZIP64 and have no fixed archive, expanded-data, or video file size cap. They hold up to 250,000 files and folders. Restores accept the same by default, or 4,096 for `--legacy`; `--max-entries` raises either limit. Archive processing uses fixed-size buffers. Encrypted chunks go directly to the video encoder.
 
-Decode accepts local MP4/MOV and Matroska/WebM, with a frame limit of 8,294,400 pixels. Until the passphrase is verified, decoding may take up to 600 seconds. After that it continues as long as FFmpeg produces a frame at least every 300 seconds, however long the video. Time spent typing the passphrase doesn't count. `--decode-timeout-secs` sets a hard limit on top. Use `--max-restore-bytes` to enforce an upper bound on extracted bytes. At 30 fps each hour carries about 778 MB of payload before encryption overhead. The video platform's upload and duration limits still apply.
-
-Existing `YTSTORE1` encrypted videos remain readable and retain their original 64 MiB encrypted payload limit.
+Decode accepts local MP4/MOV and Matroska/WebM, up to 4096×2160. Until the passphrase is verified, decoding may take up to 600 seconds. After that it continues as long as FFmpeg produces a frame at least every 300 seconds, however long the video. Time spent typing the passphrase doesn't count. `--decode-timeout-secs` sets a hard limit on top. Use `--max-restore-bytes` to enforce an upper bound on extracted bytes. The video platform's upload and duration limits still apply.
 
 ## Disk space and temporary files
 
@@ -49,16 +49,27 @@ The temporary ZIP contains plaintext. By default it goes to the system temporary
 
 ## Will a backup survive the upload?
 
-Each bit is stored as a 4×4 block in a 1280×720 frame. Backups have no error correction yet, so a single wrong bit makes the restore fail. In local tests that imitated platform re-encoding (VP9, AV1 and H.264 at typical 720p and 1080p bitrates), most re-encoded copies had a few wrong bits and could not be restored. Only copies upscaled to 4K at high bitrates restored. Download the highest quality available, and test the restore while you still have the original files.
+Every frame carries a header that identifies the backup and the frame's position, protected by error correction. The data is split into Reed–Solomon codewords spread across groups of 32 frames: each codeword repairs up to 16 damaged bytes, and a group survives up to 4 lost frames. Repeated frames are ignored, so a copy converted to 60 fps still restores, but converting to a lower frame rate (for example 30 to 24 fps) loses more frames than a group can spare; platforms keep 24, 25 and 30 fps as uploaded. A restore prints what it had to repair and how much of the correction capacity the worst spot used, so you can tell how close a download came to failing. [docs/format-v3.md](docs/format-v3.md) describes the format and the measurements behind it.
 
-Use at most 60 fps (`--fps`, default 30). Platforms drop frames above that, and a dropped or duplicated frame destroys the backup. If `ffprobe` is installed, restore warns when the downloaded video's frame rate differs from the backup's.
+| Size | Cells | Backup per hour of video (30 fps) | Upload per hour of video |
+|---|---|---|---|
+| 2160p (default) | 16 px | 378 MB | about 1.4 GB |
+| 2160p `--dense` | 8 px | 1.5 GB | about 4.9 GB |
+| 1080p | 8 px | 378 MB | about 1.4 GB |
+| 1080p `--dense` | 4 px | 1.5 GB | about 5.8 GB |
+| 720p | 8 px | 166 MB | about 0.6 GB |
+| 720p `--dense` | 4 px | 676 MB | about 2.6 GB |
+
+Upload in 4K and download the best version the platform offers, for example with `yt-dlp -f 'bv*+ba/b'`. Platforms give 4K uploads their highest bitrates, and the default 2160p cells need only about 3 Mbit/s, so they have a wide margin; they even decoded from a 1080p H.264 copy at 3 Mbit/s in local tests. Dense cells need about 11 Mbit/s at 4K and fail in lower-quality copies. Local encoders behave differently from a platform's, so test a real upload before relying on any setting: upload a test backup, download it, and restore it.
 
 When a restore fails, the message points at the cause:
 
 - **Incorrect passphrase, or the start of the video is damaged.** The first 1 MiB did not authenticate. Check the passphrase first.
-- **The backup data is damaged at chunk N of M.** The passphrase is correct, but the video changed after it was created. Try a higher-quality download.
-- **The video ended after N frames.** The download is incomplete, the platform changed the frame rate, or the header is damaged.
-- **Not a recognized backup.** The file is not a backup, or its first frame is too damaged to read.
+- **The video is too damaged to restore: frames N–M …** Those frames had more damage than error correction can repair. Try a higher-quality download.
+- **The video ended after N frames, but the backup needs M.** The download is incomplete.
+- **Not a recognized backup.** Neither a frame header nor an older backup header could be read: the file is not a backup, or it is badly damaged.
+
+Backups made before error correction (`YTSTORE2`, and `YTSTORE1` with its 64 MiB limit) still restore. They have no error correction, so a single wrong bit makes them fail with **The backup data is damaged at chunk N of M** or **The video ended after N frames**; restore them from the best copy you have, and make a new backup to get error correction.
 
 ## Recover a backup made by version 0.2
 

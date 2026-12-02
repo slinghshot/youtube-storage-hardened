@@ -2,7 +2,10 @@ mod compress;
 mod constants;
 mod decompress;
 mod encryption;
+mod frames;
+mod layout;
 mod process;
+mod rs;
 mod space;
 mod zip_utils;
 
@@ -47,8 +50,16 @@ enum Commands {
         /// Folder for the temporary plaintext archive (default: the system temporary folder)
         #[arg(long)]
         temp_dir: Option<PathBuf>,
-        /// Frames per second (at most 60, since platforms drop frames above that)
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
+        /// Video height: 2160p survives re-encoding best; YouTube serves 4K uploads at the
+        /// highest bitrates
+        #[arg(long, default_value = "2160p", value_parser = ["2160p", "1080p", "720p"])]
+        resolution: String,
+        /// Smaller cells: 4 times the data per frame, but much less margin against
+        /// re-encoding. Check that a downloaded copy restores.
+        #[arg(long)]
+        dense: bool,
+        /// Frames per second: 24, 25 or 30 (rates every YouTube version keeps)
+        #[arg(long, default_value_t = 30, value_parser = frame_rate)]
         fps: u32,
     },
     /// Restore a backup into a new private directory
@@ -77,6 +88,13 @@ enum Commands {
         #[arg(long, requires = "legacy")]
         password: bool,
     },
+}
+
+fn frame_rate(value: &str) -> std::result::Result<u32, String> {
+    match value.parse() {
+        Ok(fps @ (24 | 25 | 30)) => Ok(fps),
+        _ => Err("use 24, 25 or 30".into()),
+    }
 }
 
 const MAX_PASSPHRASE: usize = 65536;
@@ -181,7 +199,11 @@ fn run() -> Result<()> {
             audio,
             output,
             temp_dir,
+            resolution,
+            dense,
         } => {
+            let height = resolution.trim_end_matches('p').parse()?;
+            let profile = layout::choose(height, dense).ok_or("Unsupported resolution")?;
             let output = compress::output_path(&file, output.as_deref())?;
             check_new_path(&output, "output video")?;
             let temp_dir = temp_folder(temp_dir)?;
@@ -194,7 +216,8 @@ fn run() -> Result<()> {
             // Deflate barely grows incompressible data; allow 1% plus per-entry headers.
             let archive = scan.bytes + scan.bytes / 100 + scan.entries as u64 * 512 + (1 << 20);
             space::require(&temp_dir, archive, "the temporary archive")?;
-            space::require(parent_of(&output), scan.bytes, "the video")?;
+            let video = compress::estimated_video_size(&profile, encryption::v3_size(archive)?);
+            space::require(parent_of(&output), video, "the video")?;
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
@@ -208,8 +231,9 @@ fn run() -> Result<()> {
                 &output,
                 audio.as_deref(),
                 fps,
-                encryption::encrypted_size(size)?,
-                |output| encryption::encrypt(zip, size, &secret, output),
+                profile,
+                encryption::v3_size(size)?,
+                |output| encryption::encrypt_v3(zip, size, &secret, output),
             )
         }
         Commands::Decompress {
@@ -232,6 +256,14 @@ fn run() -> Result<()> {
                     let format = classify(&magic, legacy)?;
                     space::require(&temp_dir, size, "the temporary archive")?;
                     match format {
+                        Format::V3 => {
+                            // Checked before the prompt: bounded settings, enough memory.
+                            let header = encryption::V3Header::read(&mut *input)?;
+                            let secret = prompt(control, "Backup passphrase: ", piped)?;
+                            let authenticated = || control.authenticated();
+                            header.decrypt(input, size, &secret, authenticated, &mut zip)?;
+                            Ok(true)
+                        }
                         Format::V2 => {
                             let secret = prompt(control, "Backup passphrase: ", piped)?;
                             let candidates = v2_candidates(&secret);
@@ -354,6 +386,7 @@ fn check_new_path(path: &Path, what: &str) -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 enum Format {
+    V3,
     V2,
     V1,
     Legacy,
@@ -361,7 +394,9 @@ enum Format {
 
 /// Identify the payload from its first eight bytes.
 fn classify(magic: &[u8; 8], legacy: bool) -> Result<Format> {
-    if magic == encryption::MAGIC {
+    if magic == encryption::V3_MAGIC {
+        Ok(Format::V3)
+    } else if magic == encryption::MAGIC {
         Ok(Format::V2)
     } else if magic == encryption::V1_MAGIC {
         Ok(Format::V1)
@@ -453,6 +488,7 @@ mod tests {
 
     #[test]
     fn classifies_backup_formats() {
+        assert_eq!(classify(b"YTSTORE3", false).unwrap(), Format::V3);
         assert_eq!(classify(b"YTSTORE2", false).unwrap(), Format::V2);
         assert_eq!(classify(b"YTSTORE1", false).unwrap(), Format::V1);
         assert_eq!(

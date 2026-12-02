@@ -9,7 +9,7 @@ rust-version = "1.95"
 # the AES round keys and the GHASH key when a cipher is dropped.
 aes = { version = "0.8", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["zeroize"] }
 cap-std = "3"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
