@@ -10,6 +10,7 @@ mod layout;
 mod process;
 mod rs;
 mod space;
+mod web;
 mod zip_utils;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -26,7 +27,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Back up a file or folder as encrypted black-and-white video frames, and restore it.
 ///
-/// Run with no command to open the desktop interface.
+/// Run `youtube-storage web` to use it from a browser on your network instead.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -38,8 +39,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Open the desktop interface
-    Gui,
+    /// Serve the web interface on the home network (set a login password first)
+    Web {
+        /// Address and port to listen on
+        #[arg(long, default_value = "0.0.0.0:8765")]
+        listen: std::net::SocketAddr,
+        /// Set the login password, then exit. This also clears the job history.
+        #[arg(long)]
+        set_password: bool,
+    },
     /// Create an encrypted video backup
     Compress {
         #[arg(long)]
@@ -106,7 +114,7 @@ const RECOMMENDED_PASSPHRASE: usize = 12;
 
 /// The warning for a new backup's passphrase, if it is short. The video may be public, so
 /// anyone can try to guess the passphrase offline.
-fn short_passphrase_warning(secret: &str) -> Option<ctx::Notice> {
+pub(crate) fn short_passphrase_notice(secret: &str) -> Option<ctx::Notice> {
     let length = secret.chars().count();
     (length < RECOMMENDED_PASSPHRASE).then_some(ctx::Notice::ShortPassphrase { length })
 }
@@ -167,28 +175,26 @@ fn run() -> Result<()> {
         progress: &progress,
     };
     let piped = cli.passphrase_stdin;
-    let command = match cli.command {
-        Some(command) => command,
-        // Without a desktop session the GUI can't open, so show the commands instead.
-        None if !display_available() => {
-            Cli::command().print_help()?;
-            return Ok(());
-        }
-        None => Commands::Gui,
+    let Some(command) = cli.command else {
+        Cli::command().print_help()?;
+        return Ok(());
     };
     match command {
-        Commands::Gui => {
-            let status = std::process::Command::new("python3")
-                .args(["-I", "-c", include_str!("gui.py")])
-                .arg(std::env::current_exe()?)
-                .status()
-                .map_err(|e| format!("Could not launch Python. Install Python 3 with Tk: {e}"))?;
-            if !status.success() {
-                return Err(
-                    "GUI failed to start. Check Python 3, Tk and the desktop display.".into(),
-                );
+        Commands::Web {
+            listen,
+            set_password,
+        } => {
+            if set_password {
+                let state = web::state_dir()?;
+                let secret = password("New login password: ", piped)?;
+                if !piped && secret != password("Confirm login password: ", false)? {
+                    return Err("Passwords differ".into());
+                }
+                web::set_password(&state, &secret)?;
+                println!("Login password set in {}", state.display());
+                return Ok(());
             }
-            Ok(())
+            web::serve(listen)
         }
         Commands::Compress {
             file,
@@ -204,6 +210,7 @@ fn run() -> Result<()> {
             let output = compress::output_path(&file, output.as_deref())?;
             check_new_path(&output, "output video")?;
             let temp_dir = temp_folder(temp_dir)?;
+            let audio = audio.map(compress::Audio::Path);
             if let Some(audio) = &audio {
                 compress::probe_soundtrack(audio, &ctx)?;
             }
@@ -220,7 +227,7 @@ fn run() -> Result<()> {
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
             }
-            if let Some(warning) = short_passphrase_warning(&secret) {
+            if let Some(warning) = short_passphrase_notice(&secret) {
                 ctx.notify(warning);
             }
             let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir, &ctx.cancel)?;
@@ -273,13 +280,6 @@ fn run() -> Result<()> {
             )
         }
     }
-}
-
-fn display_available() -> bool {
-    cfg!(target_os = "macos")
-        || ["DISPLAY", "WAYLAND_DISPLAY"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 fn parent_of(path: &Path) -> &Path {
@@ -367,10 +367,10 @@ mod tests {
 
     #[test]
     fn warns_about_short_passphrases() {
-        assert!(short_passphrase_warning("eleven-char").is_some());
-        assert!(short_passphrase_warning("twelve-chars").is_none());
+        assert!(short_passphrase_notice("eleven-char").is_some());
+        assert!(short_passphrase_notice("twelve-chars").is_none());
         // Characters, not bytes: 11 two-byte characters are still short.
-        assert!(short_passphrase_warning(&"é".repeat(11)).is_some());
+        assert!(short_passphrase_notice(&"é".repeat(11)).is_some());
     }
 
     #[test]

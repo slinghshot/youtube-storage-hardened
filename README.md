@@ -10,11 +10,36 @@ Install Rust 1.95 and FFmpeg 5.1 or later with the libx264 encoder. Use a curren
 cargo build --release --locked
 ```
 
-## Desktop interface
+## Web interface
 
-Open the built executable with no arguments to launch the desktop interface. The GUI requires Python 3 with Tk and FFmpeg on PATH. It runs `python3`. Without a desktop session, running the binary with no arguments prints help. CLI commands require only the binary and FFmpeg at runtime.
+Run the tool on your Linux machine and use it from a browser on any device at home. After setup there is nothing to type.
 
-In **Create backup**, choose a file or folder, the output MP4, optionally a local soundtrack, and the video size (4K unless you have a reason to change it). Enter and confirm your passphrase, then select **Create backup**. In **Restore backup**, choose the video and the parent directory for the new restore folder. You can edit the suggested folder name before selecting **Restore files**. Both tabs accept an optional temporary folder (see [Disk space and temporary files](#disk-space-and-temporary-files)). **Cancel** stops a running job and removes its partial output. The GUI supports passphrase-encrypted backups. Use the CLI for legacy ZIP recovery or custom restore limits.
+```sh
+youtube-storage web --set-password   # once: choose the login password
+youtube-storage web                  # serves http://<this machine>:8765
+```
+
+Open `http://<this machine's name or IP address>:8765` and log in.
+
+- **Create backup:** drop files or a folder onto the page, or choose them; pick the video size (4K unless you have a reason to change it) and an optional soundtrack; enter a passphrase twice. The files upload, the server makes the video, and the **Jobs** tab offers it for download. Upload that video to YouTube.
+- **Restore:** choose a downloaded backup video and enter its passphrase. **Advanced** has the options for version 0.2 backups. You get the restored file, or a ZIP of the restored folder.
+- **Jobs:** progress, **Cancel**, what error correction repaired, and downloads. Backup videos stay a week and restored files a day; the list survives restarts.
+
+The page needs FFmpeg on the server, and about 512 MiB of free memory per backup or restore. Folder uploads leave out empty folders, and browsers don't send the executable bit.
+
+### What is protected
+
+- **Someone with access to the server's disk finds nothing readable.** Uploaded and restored files are only ever stored encrypted, under a random key that exists only in the running server's memory; they become unreadable when it stops. Soundtracks stay in memory. Backup videos are passphrase-encrypted and stored under random names. The job history (names, results) is encrypted under a key that only the login password unlocks. File names never reach the system log, and the server process can't be inspected or core-dumped by other users.
+- **Someone on your network needs the login password.** Five wrong passwords lock logins for ten minutes. Sessions last 12 hours. Requests from other websites and from unknown host names are refused, and restored files always download instead of opening in the page.
+
+What isn't protected:
+
+- **The network.** The page uses plain HTTP, so anyone who can capture traffic on your network can see the files, passwords and session. Use it only on a home network you trust, or over a VPN such as Tailscale. `--listen 127.0.0.1:8765` accepts local connections only, for use over an SSH tunnel.
+- **Root, or anyone who can run programs as the server's user,** can read the server's memory while it runs, and so the files it is working on.
+- **Swap.** If swap isn't encrypted, data the server holds in memory can reach the disk.
+- **Version 0.2 backups** contain unencrypted data. Restoring one through the page keeps the uploaded video on the server until its job ends.
+
+The server keeps its settings, history, videos and temporary files in `~/.local/share/youtube-storage` (or `$STATE_DIRECTORY` under systemd), which must be readable only by its owner. Change the login password on the **Settings** page; `web --set-password` replaces it and clears the history.
 
 ## Create and restore a backup
 
@@ -33,7 +58,7 @@ youtube-storage compress --file ./documents --audio ./narration.wav --output ./v
 
 The soundtrack is audible to anyone who can play the video, without the backup passphrase. FFmpeg loops or trims it to the video duration and encodes it as AAC. WAV, MP3, FLAC, M4A, AAC and Ogg inputs with at least 0.1 seconds of audio are supported. Omit `--audio` for a video-only backup.
 
-Compression prompts for a passphrase twice on the terminal. It encrypts the complete ZIP, including entry names, using Argon2id (512 MiB, 3 passes, so restoring needs about 512 MiB of free memory) with a fresh random salt and chunked AES-256-GCM. The key settings are stored in the video, so later versions can strengthen them without breaking old backups. The authentication tags bind each chunk to its position and the complete payload length. Use at least 12 characters, for example several random words: anyone who downloads the video can try to guess the passphrase offline, so shorter ones get a warning (the GUI asks before continuing). Keep the passphrase in a password manager. Restore verifies authentication before creating output files. The MP4 basename, video length, and the exact size of the encrypted archive remain visible. Compression refuses to overwrite an existing video, and both commands check their output paths before asking for the passphrase. Press Ctrl-C to cancel. The partial video or restore folder is removed.
+Compression prompts for a passphrase twice on the terminal. It encrypts the complete ZIP, including entry names, using Argon2id (512 MiB, 3 passes, so restoring needs about 512 MiB of free memory) with a fresh random salt and chunked AES-256-GCM. The key settings are stored in the video, so later versions can strengthen them without breaking old backups. The authentication tags bind each chunk to its position and the complete payload length. Use at least 12 characters, for example several random words: anyone who downloads the video can try to guess the passphrase offline, so shorter ones get a warning (the web page asks before continuing). Keep the passphrase in a password manager. Restore verifies authentication before creating output files. The MP4 basename, video length, and the exact size of the encrypted archive remain visible. Compression refuses to overwrite an existing video, and both commands check their output paths before asking for the passphrase. Press Ctrl-C to cancel. The partial video or restore folder is removed.
 
 Choose a trusted output parent directory and a new destination name. The restore root is owner-only. Files are created with mode 0600, or 0700 if the owner could execute them, and get back their modification times, as do folders. Older backups restore with mode 0600 and the restore time. Backups support regular files and folders with any name Linux allows, as long as it is valid UTF-8 and has no backslash (ZIP tools read a backslash as a folder separator). The error names the file to rename or move. Links and special files (sockets, pipes, devices) are skipped with a warning that lists them, and links are never followed. Avoid modifying the source tree during compression.
 

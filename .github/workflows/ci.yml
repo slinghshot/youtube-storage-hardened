@@ -61,8 +61,11 @@ jobs:
       - name: Old backups still restore
         run: scripts/compat.sh target/x86_64-unknown-linux-musl/release/youtube-storage
 
-      - name: Desktop interface process handling
-        run: python3 -I scripts/gui_check.py target/x86_64-unknown-linux-musl/release/youtube-storage
+      - name: Web interface
+        # sudo lets the check read the (non-dumpable) server's open files for leaks.
+        env:
+          WEB_CHECK_SUDO: "1"
+        run: python3 -I scripts/web_check.py target/x86_64-unknown-linux-musl/release/youtube-storage
 
       - name: Runs on older distributions
         run: |
