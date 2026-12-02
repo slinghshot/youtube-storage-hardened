@@ -20,6 +20,56 @@ use zip::{
     ZipArchive, ZipWriter,
 };
 
+/// The calendar date (UTC) of a day count since 1970-01-01, by Howard Hinnant's
+/// days-to-civil algorithm.
+fn civil(days: i64) -> (i64, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u8;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    } as u8;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// A modification time as the old DOS date and time (UTC; 1980–2107), which most unzip
+/// tools other than Info-ZIP read instead of the extended timestamp.
+fn dos_time(seconds: u32) -> Option<zip::DateTime> {
+    let seconds = i64::from(seconds);
+    let (year, month, day) = civil(seconds.div_euclid(86_400));
+    let time = seconds.rem_euclid(86_400);
+    zip::DateTime::from_date_and_time(
+        u16::try_from(year).ok()?,
+        month,
+        day,
+        (time / 3600) as u8,
+        (time / 60 % 60) as u8,
+        (time % 60) as u8,
+    )
+    .ok()
+}
+
+/// Options that record a modification time (seconds since 1970) both ways: as an extended
+/// timestamp, and as the DOS date and time.
+pub fn with_time(
+    base: SimpleFileOptions,
+    modified: Option<u32>,
+) -> Result<FullFileOptions<'static, 'static>> {
+    let base = match modified.and_then(dos_time) {
+        Some(time) => base.last_modified_time(time),
+        None => base,
+    };
+    Ok(base.with_extended_timestamp(modified, None, None)?)
+}
+
 /// Entry options that keep the modification time and whether the owner may execute the
 /// file. Times outside 1970–2106 (the ZIP extended timestamp's range) are left out.
 fn entry_options(
@@ -32,13 +82,14 @@ fn entry_options(
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .and_then(|age| u32::try_from(age.as_secs()).ok());
-    Ok(base
-        .unix_permissions(if executable { 0o700 } else { 0o600 })
-        .with_extended_timestamp(modified, None, None)?)
+    with_time(
+        base.unix_permissions(if executable { 0o700 } else { 0o600 }),
+        modified,
+    )
 }
 
 /// The modification time an entry recorded, if it has an extended timestamp.
-fn recorded_time<R: Read>(entry: &ZipFile<'_, R>) -> Option<SystemTime> {
+pub fn recorded_time<R: Read>(entry: &ZipFile<'_, R>) -> Option<SystemTime> {
     entry.extra_data_fields().find_map(|field| match field {
         ExtraField::ExtendedTimestamp(timestamp) => timestamp
             .mod_time()
@@ -300,7 +351,7 @@ pub fn restore(
 /// Version 0.2 stored OS paths: backslashes from Windows, `./` from `--file .`, and
 /// `../` from `--file ..`. Leading root, drive, `.` and `..` parts are dropped, as its
 /// extractor did. A `..` after a real name is refused.
-fn legacy_path(name: &str) -> std::result::Result<PathBuf, &'static str> {
+pub fn legacy_path(name: &str) -> std::result::Result<PathBuf, &'static str> {
     if name.contains('\0') {
         return Err("contains a NUL character");
     }
@@ -495,6 +546,26 @@ mod tests {
         )
         .is_err());
         Ok(())
+    }
+
+    #[test]
+    fn writes_dos_times_for_other_unzip_tools() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19_782), (2024, 2, 29));
+        // 1700000000 is 2023-11-14 22:13:20 UTC.
+        let time = dos_time(1_700_000_000).unwrap();
+        assert_eq!(
+            (
+                time.year(),
+                time.month(),
+                time.day(),
+                time.hour(),
+                time.minute(),
+                time.second()
+            ),
+            (2023, 11, 14, 22, 13, 20)
+        );
+        assert!(dos_time(0).is_none(), "before 1980");
     }
 
     #[test]

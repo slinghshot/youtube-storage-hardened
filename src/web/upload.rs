@@ -9,7 +9,7 @@ use crate::{
     ctx::CancelToken,
     encrypted_temp::{EncryptedReader, EncryptedTemp},
     process::CancelReader,
-    zip_utils::entry_path,
+    zip_utils::{entry_path, with_time},
     Result,
 };
 use serde::Deserialize;
@@ -109,11 +109,13 @@ pub fn stage(
         files.insert(path.clone());
         tops.insert(path.split('/').next().unwrap_or_default().to_owned());
         let modified = header.mtime.and_then(|seconds| u32::try_from(seconds).ok());
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o600)
-            .large_file(true)
-            .with_extended_timestamp(modified, None, None)?;
+        let options = with_time(
+            SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o600)
+                .large_file(true),
+            modified,
+        )?;
         writer.start_file(path.as_str(), options)?;
         let copied = io::copy(&mut (&mut input).take(header.size), &mut writer)?;
         if copied != header.size {
