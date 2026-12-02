@@ -14,7 +14,7 @@ mod zip_utils;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use std::{
-    io::{self, IsTerminal, Read, Seek, SeekFrom},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -224,7 +224,7 @@ fn run() -> Result<()> {
                 ctx.notify(warning);
             }
             let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir, &ctx.cancel)?;
-            let size = zip.metadata()?.len();
+            let size = zip.len();
             let options = backup::VideoOptions {
                 profile,
                 fps,
@@ -246,7 +246,8 @@ fn run() -> Result<()> {
         } => {
             check_new_path(&output, "restore folder")?;
             let temp_dir = temp_folder(temp_dir)?;
-            let mut zip = tempfile::tempfile_in(&temp_dir)?;
+            // The decrypted archive is kept encrypted under a key that only exists in memory.
+            let mut zip = encrypted_temp::EncryptedTemp::new(&temp_dir)?;
             let options = backup::ReadOptions {
                 legacy,
                 max_restore_bytes,
@@ -255,7 +256,7 @@ fn run() -> Result<()> {
             let mut secrets = Prompt { piped };
             let authenticated =
                 backup::read_video(&file, &temp_dir, &options, &mut secrets, &mut zip, &ctx)?;
-            zip.seek(SeekFrom::Start(0))?;
+            let zip = zip.finish()?;
             let secret = (!authenticated && old_password)
                 .then(|| password("Legacy ZIP password: ", piped))
                 .transpose()?;

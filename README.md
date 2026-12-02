@@ -45,7 +45,7 @@ Decode accepts local MP4/MOV and Matroska/WebM, up to 4096×2160. Until the pass
 
 Both commands keep the complete ZIP in a temporary file. Compression needs space for it and for the output MP4. Restore needs space for it and for the extracted files. Both commands check free space before asking for the passphrase, and restore checks the destination again before extracting.
 
-The temporary ZIP contains plaintext. By default it goes to the system temporary folder (`TMPDIR`, usually `/tmp`). On many Linux systems that folder is in RAM and limited to about half of it. Use `--temp-dir` to choose another folder, for example on a larger disk, or on an encrypted volume when the files require encryption at rest. The temporary folder can't be inside the folder being backed up.
+The temporary ZIP never touches the disk as plaintext: it is sealed with AES-256-GCM under a random key that exists only in the running program's memory, in a file with no name, so it is unreadable from the disk and gone when the program ends. By default it goes to the system temporary folder (`TMPDIR`, usually `/tmp`). On many Linux systems that folder is in RAM and limited to about half of it. Use `--temp-dir` to choose another folder, for example on a larger disk. The temporary folder can't be inside the folder being backed up. Restored files are, of course, written as ordinary files in the folder you choose.
 
 ## Will a backup survive the upload?
 

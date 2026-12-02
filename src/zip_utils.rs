@@ -1,12 +1,13 @@
 use crate::{
     ctx::{CancelToken, Ctx, Notice, SHOWN},
+    encrypted_temp::{EncryptedReader, EncryptedTemp},
     process::{Busy, CancelReader},
     space, Result,
 };
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -192,7 +193,7 @@ pub fn create_zip(
     max_entries: usize,
     temp_dir: &Path,
     cancel: &CancelToken,
-) -> Result<File> {
+) -> Result<EncryptedReader> {
     let Source {
         meta,
         absolute,
@@ -202,7 +203,8 @@ pub fn create_zip(
         if meta.is_dir() { &absolute } else { &parent },
         ambient_authority(),
     )?;
-    let mut writer = ZipWriter::new(tempfile::tempfile_in(temp_dir)?);
+    // Streamed (no seeking back) into a file that never holds plaintext.
+    let mut writer = ZipWriter::new_stream(EncryptedTemp::new(temp_dir)?);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut entries = 0;
     for item in WalkDir::new(&absolute).follow_root_links(false) {
@@ -237,9 +239,7 @@ pub fn create_zip(
         io::copy(&mut CancelReader(&file, cancel), &mut writer)
             .map_err(|error| format!("Cannot read {path:?}: {error}"))?;
     }
-    let mut file = writer.finish()?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+    Ok(writer.finish()?.into_inner().finish()?)
 }
 
 pub fn restore(
@@ -455,7 +455,7 @@ mod tests {
         let source = temp.path().join("source");
         fs::create_dir(&source)?;
         fs::write(source.join("notes"), b"test")?;
-        let archive = create_zip(
+        let mut archive = create_zip(
             &source,
             MAX_ENTRIES,
             &std::env::temp_dir(),
@@ -463,7 +463,7 @@ mod tests {
         )?;
         let limited = temp.path().join("limited");
         assert!(restore(
-            archive.try_clone()?,
+            &mut archive,
             &limited,
             None,
             3,
@@ -475,7 +475,7 @@ mod tests {
         assert!(!limited.exists());
         let out = temp.path().join("restore");
         restore(
-            archive.try_clone()?,
+            &mut archive,
             &out,
             None,
             u64::MAX,
@@ -793,6 +793,50 @@ mod tests {
             )?;
             assert_eq!(fs::read_dir(&out)?.count(), count);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "creates 65,537 files; run with --release -- --ignored"]
+    fn streamed_archives_hold_more_than_65535_entries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("many");
+        fs::create_dir(&source)?;
+        for i in 0..65_536 {
+            File::create(source.join(format!("f{i}")))?;
+        }
+        let archive = create_zip(&source, MAX_ENTRIES, temp.path(), &CancelToken::default())?;
+        let out = temp.path().join("out");
+        restore(
+            archive,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            MAX_ENTRIES,
+            &crate::ctx::quiet(),
+        )?;
+        assert_eq!(fs::read_dir(out.join("many"))?.count(), 65_536);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "streams a 4 GiB file; run with --release -- --ignored"]
+    fn streamed_archives_hold_files_over_4_gib() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let size = (4u64 << 30) + 10;
+        // Sparse, so it takes no space; it reads as zeros.
+        File::create(temp.path().join("big"))?.set_len(size)?;
+        let archive = create_zip(
+            &temp.path().join("big"),
+            MAX_ENTRIES,
+            temp.path(),
+            &CancelToken::default(),
+        )?;
+        let mut archive = ZipArchive::new(archive)?;
+        let mut entry = archive.by_index(0)?;
+        assert_eq!(entry.size(), size);
+        assert_eq!(io::copy(&mut entry, &mut io::sink())?, size);
         Ok(())
     }
 

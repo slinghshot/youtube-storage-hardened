@@ -7,7 +7,6 @@
 //! The writer only appends: the open record stays in memory and each record is sealed
 //! exactly once, so a key and nonce never encrypt two different plaintexts. A finished file
 //! becomes a reader that can seek, for ZIP archives.
-#![cfg_attr(not(test), allow(dead_code))] // Used by the CLI's temporary ZIP, next commit.
 
 use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Tag};
 use rand::{rngs::OsRng, RngCore};
@@ -120,6 +119,15 @@ pub struct EncryptedReader {
     /// The index of the record in `record`, if any.
     cached: Option<u64>,
     record: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for EncryptedReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the key or the cached plaintext.
+        f.debug_struct("EncryptedReader")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EncryptedReader {
