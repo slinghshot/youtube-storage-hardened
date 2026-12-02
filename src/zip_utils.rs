@@ -67,7 +67,14 @@ fn open_source(input: &Path) -> Result<Source> {
     })
 }
 
-/// The archive name for a walked entry, after the name and file-type checks.
+/// Only folders and regular files are backed up. Links and special files (sockets, pipes,
+/// devices) are skipped, and links are never followed.
+fn backed_up(entry: &walkdir::DirEntry) -> bool {
+    let kind = entry.file_type();
+    kind.is_dir() || kind.is_file()
+}
+
+/// The archive name for a walked entry, after the name check.
 fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
     let path = entry.path();
     let name = path
@@ -78,14 +85,6 @@ fn entry_name(entry: &walkdir::DirEntry, parent: &Path) -> Result<String> {
     entry_path(&name).map_err(|reason| {
         format!("Cannot back up {path:?}: {reason}. Rename it or move it out of the folder.")
     })?;
-    let kind = entry.file_type();
-    if !kind.is_dir() && !kind.is_file() {
-        return Err(format!(
-            "Cannot back up {path:?}: links and special files are not supported. \
-             Remove it or move it out of the folder."
-        )
-        .into());
-    }
     Ok(name)
 }
 
@@ -100,21 +99,62 @@ fn too_many(input: &Path, max_entries: usize) -> Box<dyn std::error::Error> {
 /// What the pre-scan found.
 #[derive(Debug)]
 pub struct Scan {
+    /// Folders and regular files to back up.
     pub entries: usize,
     /// Total size of the regular files.
     pub bytes: u64,
+    /// Links and special files that will be left out.
+    pub skipped: usize,
+    /// The first few of them, to show the user.
+    pub skipped_examples: Vec<PathBuf>,
 }
 
-/// Walk the source without reading any file: count entries, add up sizes and check every
-/// name and file type, so problems are reported before the passphrase prompt.
+/// How many skipped paths a warning lists.
+const SHOWN: usize = 20;
+
+impl Scan {
+    /// Tell the user which links and special files the backup leaves out.
+    pub fn report_skipped(&self) {
+        if self.skipped == 0 {
+            return;
+        }
+        let noun = if self.skipped == 1 {
+            "link or special file"
+        } else {
+            "links and special files"
+        };
+        eprintln!(
+            "Warning: skipped {} {noun}; only regular files and folders are backed up:",
+            self.skipped
+        );
+        for path in &self.skipped_examples {
+            eprintln!("  {path:?}");
+        }
+        if self.skipped > SHOWN {
+            eprintln!("  ...and {} more", self.skipped - SHOWN);
+        }
+    }
+}
+
+/// Walk the source without reading any file: count entries, add up sizes, check every name
+/// and note what will be skipped, so problems are reported before the passphrase prompt.
 pub fn scan(input: &Path, max_entries: usize) -> Result<Scan> {
     let source = open_source(input)?;
     let mut scan = Scan {
         entries: 0,
         bytes: 0,
+        skipped: 0,
+        skipped_examples: Vec::new(),
     };
     for item in WalkDir::new(&source.absolute).follow_root_links(false) {
         let entry = item?;
+        if !backed_up(&entry) {
+            scan.skipped += 1;
+            if scan.skipped_examples.len() < SHOWN {
+                scan.skipped_examples.push(entry.into_path());
+            }
+            continue;
+        }
         scan.entries += 1;
         if scan.entries > max_entries {
             return Err(too_many(input, max_entries));
@@ -141,15 +181,16 @@ pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<F
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o600);
-    for (i, item) in WalkDir::new(&absolute)
-        .follow_root_links(false)
-        .into_iter()
-        .enumerate()
-    {
-        if i >= max_entries {
+    let mut entries = 0;
+    for item in WalkDir::new(&absolute).follow_root_links(false) {
+        let entry = item?;
+        if !backed_up(&entry) {
+            continue;
+        }
+        entries += 1;
+        if entries > max_entries {
             return Err(too_many(input, max_entries));
         }
-        let entry = item?;
         let name = entry_name(&entry, &parent)?;
         let path = entry.path();
         if entry.file_type().is_dir() {
@@ -391,11 +432,33 @@ mod tests {
     }
 
     #[test]
-    fn refuses_links_in_backup() -> Result<()> {
+    fn skips_links_and_special_files() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        fs::write(temp.path().join("real"), b"test")?;
-        std::os::unix::fs::symlink("real", temp.path().join("alias"))?;
-        assert!(create_zip(temp.path(), MAX_ENTRIES, &std::env::temp_dir()).is_err());
+        let source = temp.path().join("source");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("private.txt"), b"not in the backup")?;
+        fs::create_dir(&source)?;
+        fs::write(source.join("real"), b"test")?;
+        std::os::unix::fs::symlink("real", source.join("alias"))?;
+        std::os::unix::fs::symlink(&outside, source.join("linked-folder"))?;
+        let _socket = std::os::unix::net::UnixListener::bind(source.join("socket"))?;
+        let found = scan(&source, MAX_ENTRIES)?;
+        assert_eq!((found.entries, found.skipped), (2, 3));
+        assert!(found.skipped_examples.contains(&source.join("alias")));
+        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let out = temp.path().join("out");
+        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        let restored: Vec<_> = walkdir::WalkDir::new(&out)
+            .min_depth(1)
+            .into_iter()
+            .map(|entry| Ok(entry?.path().strip_prefix(&out)?.to_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(
+            restored,
+            [Path::new("source"), Path::new("source/real")],
+            "only the folder and the regular file are backed up"
+        );
         Ok(())
     }
 

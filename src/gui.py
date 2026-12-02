@@ -23,6 +23,19 @@ def suggest_output(source, create):
     return str(path.with_name(name))
 
 
+def warnings(stderr):
+    """The warning lines (and their indented details) from a command's error output."""
+    lines, keep = [], False
+    for line in stderr.splitlines():
+        if line.startswith("Warning:"):
+            keep = True
+        elif not line.startswith("  "):
+            keep = False
+        if keep:
+            lines.append(line)
+    return "\n".join(lines[:40])
+
+
 class Job:
     """One CLI command, in its own process group. Cancelling sends SIGTERM so the command
     stops FFmpeg and removes its partial output; kill() is the fallback if it doesn't stop."""
@@ -33,6 +46,8 @@ class Job:
                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                         start_new_session=True)
         self.secret = secret
+        # Warnings printed by a command that succeeded, such as skipped links.
+        self.warnings = ""
 
     def wait(self):
         """Run to completion. Returns an error message, or "" on success."""
@@ -43,6 +58,7 @@ class Job:
         finally:
             self.secret = ""
         if self.process.returncode == 0:
+            self.warnings = warnings(stderr.decode("utf-8", "replace"))
             return ""
         return stderr[-3000:].decode("utf-8", "replace").strip() or "The operation failed."
 
@@ -190,6 +206,8 @@ def main(executable):
             messagebox.showerror("Backup operation failed", error)
         else:
             status.set("Saved to " + destination)
+            if job.warnings:
+                messagebox.showwarning("Finished with warnings", job.warnings)
 
     def start(args, secret, destination):
         if state["job"]:

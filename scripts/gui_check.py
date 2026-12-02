@@ -74,6 +74,14 @@ def main():
         job = gui.Job(BINARY, ["compress", "--file", "note.txt", "--output", "note.mp4",
                                "--passphrase-stdin"], "pw")
         check(job.wait() == "" and os.path.exists("note.mp4"), "compress succeeds")
+        os.makedirs("linked")
+        with open("linked/real.txt", "w") as handle:
+            handle.write("kept\n")
+        os.symlink("real.txt", "linked/alias")
+        job = gui.Job(BINARY, ["compress", "--file", "linked", "--output", "linked.mp4",
+                               "--passphrase-stdin"], "pw")
+        check(job.wait() == "" and "skipped 1 link or special file" in job.warnings and "alias" in job.warnings,
+              "a skipped link succeeds with a warning the window can show")
         error = gui.Job(BINARY, ["decompress", "--file", "note.mp4", "--output", "bad",
                                  "--passphrase-stdin"], "wrong").wait()
         check("incorrect passphrase" in error and not os.path.exists("bad"), "a wrong passphrase is reported")

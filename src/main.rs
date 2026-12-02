@@ -174,6 +174,7 @@ fn run() -> Result<()> {
                 compress::probe_soundtrack(audio)?;
             }
             let scan = zip_utils::scan(&file, constants::MAX_ENTRIES)?;
+            scan.report_skipped();
             check_temp_outside(&temp_dir, &file)?;
             // Deflate barely grows incompressible data; allow 1% plus per-entry headers.
             let archive = scan.bytes + scan.bytes / 100 + scan.entries as u64 * 512 + (1 << 20);
