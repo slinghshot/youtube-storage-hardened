@@ -9,7 +9,6 @@
 //! A codeword with `parity` check bytes can be repaired when 2·errors + erasures ≤ parity.
 //! Beyond that, decoding usually reports the damage, but can occasionally produce a different
 //! valid codeword; callers rely on authentication (AES-GCM, CRC) to catch that.
-#![cfg_attr(not(test), allow(dead_code))] // Used by the v3 layout, added in a later commit.
 
 const fn tables() -> ([u8; 512], [u8; 256]) {
     let mut exp = [0u8; 512];
@@ -146,6 +145,7 @@ impl Code {
         Self { parity, generator }
     }
 
+    #[cfg(test)]
     pub fn parity(&self) -> usize {
         self.parity
     }

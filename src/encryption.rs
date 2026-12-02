@@ -37,7 +37,6 @@ const LEGACY_KDF: Kdf = Kdf {
 /// New backups: 512 MiB and about a second on a current desktop (memory makes guessing
 /// expensive on GPUs). Stored in the header, so later versions can raise it without
 /// breaking old videos.
-#[cfg_attr(not(test), allow(dead_code))] // Used by the v3 encoder, added in a later commit.
 pub const V3_KDF: Kdf = Kdf {
     memory_kib: 512 * 1024,
     iterations: 3,
@@ -151,7 +150,8 @@ fn records_size(zip_size: u64) -> Option<u64> {
     zip_size.checked_add(zip_size.div_ceil(CHUNK_SIZE).max(1) * TAG_SIZE as u64)
 }
 
-pub fn encrypted_size(zip_size: u64) -> Result<u64> {
+#[cfg(test)]
+fn encrypted_size(zip_size: u64) -> Result<u64> {
     records_size(zip_size)
         .and_then(|size| size.checked_add(HEADER_SIZE))
         .ok_or_else(|| "Archive is too large for the video header".into())
@@ -180,13 +180,15 @@ fn seal_records(
     Ok(())
 }
 
-/// Write a YTSTORE2 stream. Replaced by `encrypt_v3` once the v3 encoder lands.
-pub fn encrypt(zip: impl Read, zip_size: u64, password: &str, output: impl Write) -> Result<()> {
+/// Write a YTSTORE2 stream, as releases before v3 did. Kept to test YTSTORE2 decryption.
+#[cfg(test)]
+fn encrypt(zip: impl Read, zip_size: u64, password: &str, output: impl Write) -> Result<()> {
     let mut salt = [0; SALT_SIZE];
     OsRng.try_fill_bytes(&mut salt)?;
     encrypt_with_salt(zip, zip_size, password, &salt, output)
 }
 
+#[cfg(test)]
 fn encrypt_with_salt(
     zip: impl Read,
     zip_size: u64,
@@ -310,7 +312,6 @@ pub struct V3Header {
 }
 
 /// Size of a YTSTORE3 stream for a ZIP of `zip_size` bytes.
-#[cfg_attr(not(test), allow(dead_code))] // Used by the v3 encoder, added in a later commit.
 pub fn v3_size(zip_size: u64) -> Result<u64> {
     records_size(zip_size)
         .and_then(|size| size.checked_add(V3_HEADER_SIZE))
@@ -366,7 +367,6 @@ impl V3Header {
 }
 
 /// Write a YTSTORE3 stream: magic, settings, a fresh salt, then the records.
-#[allow(dead_code)] // Used by the v3 encoder, added in a later commit.
 pub fn encrypt_v3(zip: impl Read, zip_size: u64, password: &str, output: impl Write) -> Result<()> {
     let mut salt = [0; SALT_SIZE];
     OsRng.try_fill_bytes(&mut salt)?;

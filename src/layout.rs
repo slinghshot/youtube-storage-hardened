@@ -15,7 +15,6 @@
 //!
 //! Every group is complete: the last one is padded with random bytes, as are the few slots
 //! per group that don't fill a whole codeword, so frames always look like noise.
-#![cfg_attr(not(test), allow(dead_code))] // Used by the v3 encoder and decoder, added later.
 
 use crate::rs::Code;
 use std::collections::VecDeque;
@@ -82,6 +81,45 @@ impl Profile {
         let payload = (0..bytes).filter(|&i| !is_header[i]).collect();
         (header, payload)
     }
+}
+
+/// Frames per interleaving group, and RS parity bytes per codeword, for every profile. A
+/// codeword repairs 16 damaged bytes, or up to 4 lost frames per 32-frame group.
+const DEPTH: usize = 32;
+const PARITY: usize = 32;
+
+const fn profile(id: u8, name: &'static str, height: u32, cell: usize) -> Profile {
+    let width = height * 16 / 9;
+    Profile {
+        id,
+        name,
+        width,
+        height,
+        grid_w: width as usize / cell,
+        grid_h: height as usize / cell,
+        depth: DEPTH,
+        parity: PARITY,
+    }
+}
+
+/// Every profile a video may use. See docs/format-v3.md for the measurements behind them.
+/// Cells are 8 or 16 pixels so they line up with codecs' transform blocks; "dense" halves
+/// the cell size for 4× the data, with much less margin against re-encoding.
+pub const PROFILES: [Profile; 6] = [
+    profile(1, "2160p", 2160, 16),
+    profile(2, "2160p dense", 2160, 8),
+    profile(3, "1080p", 1080, 8),
+    profile(4, "1080p dense", 1080, 4),
+    profile(5, "720p", 720, 8),
+    profile(6, "720p dense", 720, 4),
+];
+
+/// The profile for an output height (2160, 1080 or 720) and density.
+pub fn choose(height: u32, dense: bool) -> Option<Profile> {
+    PROFILES
+        .iter()
+        .find(|p| p.height == height && p.name.ends_with("dense") == dense)
+        .copied()
 }
 
 /// What every frame header says. All but `frame` are the same for every frame of a video.
@@ -659,6 +697,35 @@ mod tests {
             .to_string(),
             "frames 16–23 are missing or unreadable"
         );
+    }
+
+    #[test]
+    fn profiles_are_valid_and_distinct() {
+        for (index, p) in PROFILES.iter().enumerate() {
+            assert_eq!(p.id as usize, index + 1);
+            assert_eq!(
+                (p.grid_w % 8, p.width as usize % p.grid_w),
+                (0, 0),
+                "{}",
+                p.name
+            );
+            assert!(p.codewords() > 0 && p.group_data() > 0);
+        }
+        let grids: Vec<_> = PROFILES.iter().map(|p| (p.grid_w, p.grid_h)).collect();
+        assert_eq!(
+            grids,
+            [
+                (240, 135),
+                (480, 270),
+                (240, 135),
+                (480, 270),
+                (160, 90),
+                (320, 180)
+            ]
+        );
+        assert_eq!(choose(2160, false).unwrap().name, "2160p");
+        assert_eq!(choose(720, true).unwrap().name, "720p dense");
+        assert!(choose(1440, false).is_none());
     }
 
     #[test]

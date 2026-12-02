@@ -1,13 +1,15 @@
 use crate::{
     constants::*,
+    frames::{Detector, Sampler, Y4m, MAX_PIXELS},
+    layout::{Damage, Decoder, Profile, PROFILES},
     process::{Limits, Outcome, Watchdog, CANCELLED},
     space, Result,
 };
 use std::{
     cell::Cell,
-    io::{self, Read},
+    io::{self, BufReader, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     time::Duration,
 };
 
@@ -118,16 +120,284 @@ fn probe(file: &Path) -> Option<Probe> {
 
 const VIDEO_FORMATS: &str = "mov,matroska,webm";
 
-pub fn decode<T>(
-    file: &Path,
-    cap_secs: Option<u32>,
-    consume: impl FnOnce(u64, &mut dyn Read, &Control) -> Result<T>,
-) -> Result<T> {
+/// Frames to read looking for a v3 frame header before trying the older format.
+const DETECT_FRAMES: u64 = 90;
+
+/// Decode a backup video and hand its stream to `consume` (with the stream's size).
+/// v3 videos are recognised by their frame headers; anything else goes to the older
+/// (YTSTORE2, YTSTORE1, version 0.2) decoder, which is unchanged.
+pub fn decode<T, F>(file: &Path, cap_secs: Option<u32>, consume: F) -> Result<T>
+where
+    F: FnOnce(u64, &mut dyn Read, &Control) -> Result<T>,
+{
     let metadata = file.symlink_metadata()?;
     if !metadata.is_file() {
         return Err("Expected a local regular video file".into());
     }
     let file = file.canonicalize()?;
+    match decode_v3(&file, cap_secs, consume)? {
+        Ok(result) => Ok(result),
+        Err(consume) => decode_v2(&file, cap_secs, consume).map_err(|error| {
+            let error = error.to_string();
+            // Errors that mean the older decoder couldn't recognise the video either.
+            let unrecognised = [
+                "Not a",
+                "The video has no frames",
+                "The backup header is damaged",
+            ]
+            .iter()
+            .any(|start| error.starts_with(start))
+                || error.contains("header may be damaged");
+            if unrecognised {
+                format!(
+                    "{error}. No error-corrected (v3) frame header was found in the first \
+                     {DETECT_FRAMES} frames either."
+                )
+                .into()
+            } else {
+                error.into()
+            }
+        }),
+    }
+}
+
+/// The stream of a v3 video, read frame by frame and error-corrected group by group.
+struct V3Stream<'a> {
+    y4m: Y4m<BufReader<ChildStdout>>,
+    sampler: Sampler,
+    bytes: Vec<u8>,
+    decoder: Decoder,
+    watchdog: &'a Watchdog,
+    /// Frames read, including those before the first readable header.
+    frames: u64,
+    ended: bool,
+    damage: Option<Damage>,
+}
+
+impl V3Stream<'_> {
+    fn push(&mut self) -> io::Result<()> {
+        self.sampler.sample(self.y4m.last_frame(), &mut self.bytes);
+        let result = self.decoder.push(&self.bytes);
+        result.map_err(|damage| self.fail(damage))
+    }
+
+    fn fail(&mut self, damage: Damage) -> io::Error {
+        self.damage = Some(damage);
+        io::Error::other("the video is too damaged to restore")
+    }
+}
+
+impl Read for V3Stream<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.decoder.buffered() > 0 || buffer.is_empty() {
+                return Ok(self.decoder.read(buffer));
+            }
+            if self.decoder.done() {
+                return Ok(0);
+            }
+            if self.ended {
+                let result = self.decoder.finish();
+                result.map_err(|damage| self.fail(damage))?;
+                continue;
+            }
+            match self.y4m.next_frame()? {
+                Some(_) => {
+                    self.frames += 1;
+                    self.watchdog.progress();
+                    self.push()?;
+                }
+                None => self.ended = true,
+            }
+        }
+    }
+}
+
+/// Explain why a v3 video couldn't be restored.
+fn damage_message(
+    damage: &Damage,
+    profile: &Profile,
+    size: u64,
+    frames: u64,
+    ended: bool,
+) -> String {
+    let total = profile.frames_for(size);
+    match damage {
+        _ if ended && frames < total => format!(
+            "The video ended after {frames} frames, but the backup needs {total}. The \
+             download is probably incomplete."
+        ),
+        _ => format!(
+            "The video is too damaged to restore: {damage}. Everything before that was \
+             repaired. Try a higher-quality download, such as the 2160p version."
+        ),
+    }
+}
+
+/// Decode a v3 video, or give `consume` back if the file isn't one.
+fn decode_v3<T, F>(
+    file: &Path,
+    cap_secs: Option<u32>,
+    consume: F,
+) -> Result<std::result::Result<T, F>>
+where
+    F: FnOnce(u64, &mut dyn Read, &Control) -> Result<T>,
+{
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            VIDEO_FORMATS,
+            "-max_pixels",
+            &MAX_PIXELS.to_string(),
+            "-i",
+        ])
+        .arg(file)
+        .args([
+            "-map",
+            "0:v:0",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "yuv4mpegpipe",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+    let cap = cap_secs.map(|secs| Duration::from_secs(u64::from(secs)));
+    let first = cap.map_or(BEFORE_AUTHENTICATION, |cap| cap.min(BEFORE_AUTHENTICATION));
+    let limits = Limits {
+        total: Some(first),
+        stall: Some(STALL),
+    };
+    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let control = Control {
+        watchdog: &watchdog,
+        cap,
+        deadline: Cell::new(Some(first)),
+    };
+    // Look for a frame header. Anything that isn't a v3 video goes to the older decoder.
+    let found = (|| -> io::Result<_> {
+        let mut y4m = Y4m::new(stdout)?;
+        let mut detector = Detector::new(&PROFILES, y4m.width, y4m.height);
+        for frames in 1..=DETECT_FRAMES {
+            let Some(pixels) = y4m.next_frame()? else {
+                break;
+            };
+            watchdog.progress();
+            if let Some((profile, header)) = detector.detect(pixels) {
+                return Ok(Some((y4m, profile, header, frames)));
+            }
+        }
+        Ok(None)
+    })();
+    let Ok(Some((y4m, profile, header, frames))) = found else {
+        if CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+            watchdog.abort()?;
+            return Err("Cancelled".into());
+        }
+        watchdog.abort()?;
+        return Ok(Err(consume));
+    };
+    let (width, height) = (y4m.width, y4m.height);
+    let mut stream = V3Stream {
+        y4m,
+        sampler: Sampler::new(&profile, width, height),
+        bytes: vec![0; profile.frame_bytes()],
+        decoder: Decoder::new(profile, header),
+        watchdog: &watchdog,
+        frames,
+        ended: false,
+        damage: None,
+    };
+    let result = stream
+        .push()
+        .map_err(|error| error.into())
+        .and_then(|()| consume(header.size, &mut stream, &control));
+    let deadline = control.deadline.get();
+    let (frames, ended, damage, stats) = (
+        stream.frames,
+        stream.ended,
+        stream.damage.take(),
+        stream.decoder.stats,
+    );
+    drop(stream);
+    let error = match result {
+        Ok(result) => {
+            watchdog.abort()?;
+            report(&profile, frames, &stats);
+            return Ok(Ok(result));
+        }
+        Err(error) => error,
+    };
+    let outcome = if ended {
+        watchdog.finish(Duration::from_secs(5))?
+    } else {
+        watchdog.abort()?
+    };
+    Err(match outcome {
+        Outcome::TimedOut => timed_out(deadline, cap),
+        Outcome::Stalled => format!(
+            "FFmpeg produced no frames for {} seconds after frame {frames}",
+            STALL.as_secs()
+        )
+        .into(),
+        Outcome::Cancelled => "Cancelled".into(),
+        Outcome::Exited(status) if ended && !status.success() => format!(
+            "FFmpeg could not decode the video after {frames} frames ({status}). The file \
+             may be damaged or incomplete."
+        )
+        .into(),
+        _ => match damage {
+            Some(damage) => damage_message(&damage, &profile, header.size, frames, ended).into(),
+            None => error,
+        },
+    })
+}
+
+/// One line on stderr about what error correction had to do.
+fn report(profile: &Profile, frames: u64, stats: &crate::layout::Stats) {
+    if stats.corrected == 0 && stats.rebuilt_frames == 0 {
+        eprintln!("Read {frames} frames ({}): no damage found.", profile.name);
+    } else {
+        eprintln!(
+            "Read {frames} frames ({}). Error correction repaired {} bytes and rebuilt {} \
+             missing or unreadable frames; the most damaged part used {}% of its capacity.",
+            profile.name, stats.corrected, stats.rebuilt_frames, stats.worst_percent
+        );
+    }
+}
+
+fn timed_out(deadline: Option<Duration>, cap: Option<Duration>) -> Box<dyn std::error::Error> {
+    match deadline {
+        Some(limit) if Some(limit) == cap => {
+            format!("Decoding exceeded {} seconds", limit.as_secs()).into()
+        }
+        Some(limit) => format!(
+            "Decoding exceeded {} seconds. Use --decode-timeout-secs to allow more.",
+            limit.as_secs()
+        )
+        .into(),
+        None => "Decoding timed out".into(),
+    }
+}
+
+/// The decoder for YTSTORE2, YTSTORE1 and version 0.2 videos, unchanged.
+fn decode_v2<T>(
+    file: &Path,
+    cap_secs: Option<u32>,
+    consume: impl FnOnce(u64, &mut dyn Read, &Control) -> Result<T>,
+) -> Result<T> {
+    let file = file.to_path_buf();
     let probe = probe(&file);
     let rate = probe.as_ref().map(|probe| probe.rate);
     let mut child = Command::new("ffmpeg")
@@ -241,17 +511,7 @@ pub fn decode<T>(
         watchdog.abort()?
     };
     let error: Box<dyn std::error::Error> = match outcome {
-        Outcome::TimedOut => match deadline {
-            Some(limit) if Some(limit) == cap => {
-                format!("Decoding exceeded {} seconds", limit.as_secs()).into()
-            }
-            Some(limit) => format!(
-                "Decoding exceeded {} seconds. Use --decode-timeout-secs to allow more.",
-                limit.as_secs()
-            )
-            .into(),
-            None => "Decoding timed out".into(),
-        },
+        Outcome::TimedOut => timed_out(deadline, cap),
         Outcome::Stalled => format!(
             "FFmpeg produced no frames for {} seconds after frame {frames_read}",
             STALL.as_secs()

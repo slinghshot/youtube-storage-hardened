@@ -1,6 +1,5 @@
 //! Reading v3 frames: FFmpeg's Y4M output, cell sampling at any resolution, and profile
 //! detection. Also renders cells for the encoder.
-#![cfg_attr(not(test), allow(dead_code))] // Used by the v3 encoder and decoder, added later.
 
 use crate::layout::{read_header, Header, Profile};
 use std::io::{self, BufRead, Read};
@@ -70,6 +69,11 @@ impl<R: BufRead> Y4m<R> {
             height,
             pixels: vec![0; width * height],
         })
+    }
+
+    /// The pixels of the frame `next_frame` returned last.
+    pub fn last_frame(&self) -> &[u8] {
+        &self.pixels
     }
 
     /// The next frame's pixels, or None at the end of the video.
