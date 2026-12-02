@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Storage</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main id="login" class="narrow" hidden>
+  <h1>YouTube Storage</h1>
+  <form id="login-form" class="card">
+    <label for="login-password">Password</label>
+    <input type="password" id="login-password" autocomplete="current-password" required>
+    <button type="submit">Log in</button>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+  <p class="note">This page travels over plain HTTP. Use it only on a network you trust.</p>
+</main>
+
+<div id="app" hidden>
+  <header>
+    <h1>YouTube Storage</h1>
+    <nav aria-label="Sections">
+      <button type="button" data-tab="settings" aria-current="page">Settings</button>
+    </nav>
+    <button type="button" id="logout" class="quiet">Log out</button>
+  </header>
+
+  <main>
+    <section id="tab-settings" class="tab narrow">
+      <h2>Change the login password</h2>
+      <form id="password-form" class="card">
+        <label for="password-current">Current password</label>
+        <input type="password" id="password-current" autocomplete="current-password" required>
+        <label for="password-new">New password</label>
+        <input type="password" id="password-new" autocomplete="new-password" required>
+        <label for="password-confirm">Confirm new password</label>
+        <input type="password" id="password-confirm" autocomplete="new-password" required>
+        <p class="note">Don't reuse a backup passphrase: the login password protects this page, not your backups.</p>
+        <button type="submit">Change password</button>
+        <p class="status" id="password-status" role="status"></p>
+      </form>
+    </section>
+  </main>
+</div>
+</body>
+</html>

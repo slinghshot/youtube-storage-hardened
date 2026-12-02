@@ -63,7 +63,7 @@ impl Kdf {
 
     /// Settings a backup may ask for. Generous for real backups, but bounded so a damaged
     /// or hostile header can't demand unbounded memory (1 GiB) or time.
-    fn check(self) -> Result<()> {
+    pub fn check(self) -> Result<()> {
         let sane = (1..=4).contains(&self.lanes)
             && (1..=64).contains(&self.iterations)
             && (8 * self.lanes..=1 << 20).contains(&self.memory_kib)
@@ -105,7 +105,8 @@ fn check_memory(bytes: u64) -> Result<()> {
     }
 }
 
-fn derive_key(password: &str, salt: &[u8], kdf: Kdf) -> Result<Zeroizing<[u8; 32]>> {
+/// A 32-byte key from a password with Argon2id. Also used for the web interface's login.
+pub fn derive_key(password: &str, salt: &[u8], kdf: Kdf) -> Result<Zeroizing<[u8; 32]>> {
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.lanes, Some(32))
         .map_err(|error| format!("Invalid key derivation settings: {error}"))?;
     let count = params.block_count();

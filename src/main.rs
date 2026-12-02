@@ -10,6 +10,7 @@ mod layout;
 mod process;
 mod rs;
 mod space;
+mod web;
 mod zip_utils;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -40,6 +41,15 @@ struct Cli {
 enum Commands {
     /// Open the desktop interface
     Gui,
+    /// Serve the web interface on the home network (set a login password first)
+    Web {
+        /// Address and port to listen on
+        #[arg(long, default_value = "0.0.0.0:8765")]
+        listen: std::net::SocketAddr,
+        /// Set the login password, then exit. This also clears the job history.
+        #[arg(long)]
+        set_password: bool,
+    },
     /// Create an encrypted video backup
     Compress {
         #[arg(long)]
@@ -177,6 +187,22 @@ fn run() -> Result<()> {
         None => Commands::Gui,
     };
     match command {
+        Commands::Web {
+            listen,
+            set_password,
+        } => {
+            if set_password {
+                let state = web::state_dir()?;
+                let secret = password("New login password: ", piped)?;
+                if !piped && secret != password("Confirm login password: ", false)? {
+                    return Err("Passwords differ".into());
+                }
+                web::set_password(&state, &secret)?;
+                println!("Login password set in {}", state.display());
+                return Ok(());
+            }
+            web::serve(listen)
+        }
         Commands::Gui => {
             let status = std::process::Command::new("python3")
                 .args(["-I", "-c", include_str!("gui.py")])
