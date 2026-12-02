@@ -60,7 +60,8 @@ impl<R: BufRead> Y4m<R> {
                 _ => {}
             }
         }
-        if !mono || width < 8 || height < 8 || width * height > MAX_PIXELS {
+        let pixels = usize::checked_mul(width, height).unwrap_or(usize::MAX);
+        if !mono || width < 8 || height < 8 || pixels > MAX_PIXELS {
             return Err(invalid("unsupported video size or pixel format"));
         }
         Ok(Self {
@@ -373,6 +374,7 @@ mod tests {
         for header in [
             &b"YUV4MPEG2 W16 H8 C420jpeg\n"[..],
             b"YUV4MPEG2 W100000 H100000 Cmono\n",
+            b"YUV4MPEG2 W18446744073709551615 H18446744073709551615 Cmono\n",
             b"YUV4MPEG2 W16 H8 Cmono",
             b"RIFF",
         ] {

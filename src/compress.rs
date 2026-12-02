@@ -120,6 +120,9 @@ pub fn encode(
     write_stream: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let frame_count = profile.frames_for(size);
+    if frame_count > u64::from(u32::MAX) {
+        return Err("The backup is too large for one video".into());
+    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
