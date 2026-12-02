@@ -3,6 +3,7 @@ mod constants;
 mod decompress;
 mod encryption;
 mod process;
+mod rs;
 mod space;
 mod zip_utils;
 
