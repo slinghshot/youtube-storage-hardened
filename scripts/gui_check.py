@@ -86,6 +86,10 @@ def main():
                                "--passphrase-stdin"], "pw")
         check(job.wait() == "" and "skipped 1 link or special file" in job.warnings and "alias" in job.warnings,
               "a skipped link succeeds with a warning the window can show")
+        for index, (label, arguments) in enumerate(gui.VIDEO_SIZES.items()):
+            job = gui.Job(BINARY, ["compress", "--file", "note.txt", "--output", f"size{index}.mp4",
+                                   "--passphrase-stdin", *arguments], "pw")
+            check(job.wait() == "", f"video size {label!r} is accepted")
         error = gui.Job(BINARY, ["decompress", "--file", "note.mp4", "--output", "bad",
                                  "--passphrase-stdin"], "wrong").wait()
         check("incorrect passphrase" in error and not os.path.exists("bad"), "a wrong passphrase is reported")
