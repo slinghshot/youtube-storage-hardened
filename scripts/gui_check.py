@@ -68,6 +68,10 @@ def main():
         check(gui.suggest_output("/a/clip.MP4", True) == "/a/clip-backup.mp4",
               "an .mp4 source doesn't suggest itself as the output")
         check(gui.suggest_output("/v/backup.mp4", False) == "/v/backup-restored", "restore folder name")
+        check(gui.warnings("Warning: the passphrase has only 2 characters.\nWarning: skipped 1 link or "
+                           "special file; only regular files and folders are backed up:\n  \"/a/b\"\n")
+              == 'Warning: skipped 1 link or special file; only regular files and folders are backed up:\n  "/a/b"',
+              "the window shows warnings, except the passphrase one it already asked about")
 
         with open("note.txt", "w") as handle:
             handle.write("hello\n")

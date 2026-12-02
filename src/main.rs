@@ -80,6 +80,21 @@ enum Commands {
 }
 
 const MAX_PASSPHRASE: usize = 65536;
+/// Shorter passphrases get a warning when a backup is created (the GUI uses the same number).
+const RECOMMENDED_PASSPHRASE: usize = 12;
+
+/// The warning for a new backup's passphrase, if it is short. The video may be public, so
+/// anyone can try to guess the passphrase offline.
+fn short_passphrase_warning(secret: &str) -> Option<String> {
+    let length = secret.chars().count();
+    (length < RECOMMENDED_PASSPHRASE).then(|| {
+        format!(
+            "Warning: the passphrase has only {length} characters. Anyone who downloads the \
+             video can try to guess it offline; use at least {RECOMMENDED_PASSPHRASE}, for \
+             example several random words."
+        )
+    })
+}
 
 fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
     // Sized up front so the secret is never copied by a reallocation.
@@ -183,6 +198,9 @@ fn run() -> Result<()> {
             let secret = password("New backup passphrase: ", piped)?;
             if !piped && secret != password("Confirm passphrase: ", false)? {
                 return Err("Passphrases differ".into());
+            }
+            if let Some(warning) = short_passphrase_warning(&secret) {
+                eprintln!("{warning}");
             }
             let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir)?;
             let size = zip.metadata()?.len();
@@ -396,6 +414,14 @@ mod tests {
         std::os::unix::fs::symlink(temp.path().join("nowhere"), &dangling)?;
         assert!(check_new_path(&dangling, "output video").is_err());
         check_new_path(&temp.path().join("new.mp4"), "output video")
+    }
+
+    #[test]
+    fn warns_about_short_passphrases() {
+        assert!(short_passphrase_warning("eleven-char").is_some());
+        assert!(short_passphrase_warning("twelve-chars").is_none());
+        // Characters, not bytes: 11 two-byte characters are still short.
+        assert!(short_passphrase_warning(&"é".repeat(11)).is_some());
     }
 
     #[test]

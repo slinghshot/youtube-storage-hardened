@@ -11,6 +11,8 @@ from tkinter import filedialog, messagebox, ttk
 
 # Seconds to wait for a cancelled command to clean up before killing it outright.
 CANCEL_GRACE = 15
+# Shorter passphrases need confirmation when creating a backup (the CLI warns below this).
+RECOMMENDED_PASSPHRASE = 12
 
 
 def suggest_output(source, create):
@@ -27,7 +29,10 @@ def warnings(stderr):
     """The warning lines (and their indented details) from a command's error output."""
     lines, keep = [], False
     for line in stderr.splitlines():
-        if line.startswith("Warning:"):
+        # The window already asked about a short passphrase before starting.
+        if line.startswith("Warning: the passphrase"):
+            keep = False
+        elif line.startswith("Warning:"):
             keep = True
         elif not line.startswith("  "):
             keep = False
@@ -157,6 +162,13 @@ class BackupForm(ttk.Frame):
             return
         if self.create and secret != self.confirm.get():
             messagebox.showerror("Passphrase mismatch", "Enter the same passphrase in both fields.")
+            return
+        if self.create and len(secret) < RECOMMENDED_PASSPHRASE and not messagebox.askyesno(
+                "Short passphrase",
+                f"The passphrase has only {len(secret)} characters. Anyone who downloads the video can "
+                f"try to guess it offline. Use at least {RECOMMENDED_PASSPHRASE}, for example several "
+                "random words.\n\nCreate the backup with this passphrase anyway?",
+                icon="warning", default="no"):
             return
         if os.path.lexists(self.output.get()):
             messagebox.showerror("Destination exists", "Choose a new output path.")
