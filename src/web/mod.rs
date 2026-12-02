@@ -88,6 +88,8 @@ const UPLOAD_KEPT: Duration = Duration::from_secs(3600);
 const RESTORE_KEPT: Duration = Duration::from_secs(24 * 3600);
 /// How long a new backup video is kept for download.
 const VIDEO_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The largest soundtrack accepted (held in memory).
+const MAX_SOUNDTRACK: u64 = 64 << 20;
 
 struct Pending {
     staged: upload::Staged,
@@ -116,6 +118,8 @@ struct Inner {
     videos: PathBuf,
     uploads: Mutex<HashMap<String, Pending>>,
     pending_videos: Mutex<HashMap<String, PendingVideo>>,
+    /// Uploaded soundtracks, held in memory only.
+    soundtracks: Mutex<HashMap<String, (compress::Audio, Instant)>>,
     /// Newest first.
     jobs: Mutex<Vec<Arc<Job>>>,
 }
@@ -144,6 +148,10 @@ impl Inner {
             .lock()
             .unwrap()
             .retain(|_, pending| pending.created.elapsed() < UPLOAD_KEPT);
+        self.soundtracks
+            .lock()
+            .unwrap()
+            .retain(|_, (_, created)| created.elapsed() < UPLOAD_KEPT);
         self.jobs.lock().unwrap().retain(|job| {
             let keep = job.running()
                 || match job.kind {
@@ -205,6 +213,7 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
         videos,
         uploads: Mutex::new(HashMap::new()),
         pending_videos: Mutex::new(HashMap::new()),
+        soundtracks: Mutex::new(HashMap::new()),
         jobs: Mutex::new(Vec::new()),
     }));
     app.0.clean_up();
@@ -228,6 +237,10 @@ fn router(app: App) -> Router {
             post(upload_backup).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/uploads/{id}", axum::routing::delete(discard_upload))
+        .route(
+            "/api/soundtracks",
+            post(upload_soundtrack).layer(DefaultBodyLimit::disable()),
+        )
         .route("/api/backups", post(start_backup))
         .route(
             "/api/videos",
@@ -554,10 +567,41 @@ async fn discard_upload(State(app): State<App>, UrlPath(id): UrlPath<String>) ->
     Json(json!({ "discarded": true })).into_response()
 }
 
+/// Receive a soundtrack. It is kept in a sealed memfd, never on disk.
+async fn upload_soundtrack(State(app): State<App>, headers: HeaderMap, body: Body) -> Response {
+    if content_length(&headers).is_none_or(|length| length > MAX_SOUNDTRACK) {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Soundtracks can be at most 64 MB",
+        );
+    }
+    let input = blocking_body(body);
+    let audio = tokio::task::spawn_blocking(move || {
+        compress::memory_soundtrack(input, MAX_SOUNDTRACK).map_err(|e| e.to_string())
+    })
+    .await;
+    match audio {
+        Ok(Ok(audio)) => {
+            let id = random_id();
+            app.0.clean_up();
+            app.0
+                .soundtracks
+                .lock()
+                .unwrap()
+                .insert(id.clone(), (audio, Instant::now()));
+            Json(json!({ "soundtrack": id })).into_response()
+        }
+        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, &message),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "The upload failed"),
+    }
+}
+
 #[derive(Deserialize)]
 struct BackupRequest {
     upload: String,
     passphrase: String,
+    #[serde(default)]
+    soundtrack: Option<String>,
     #[serde(default = "default_resolution")]
     resolution: String,
     #[serde(default)]
@@ -592,6 +636,18 @@ async fn start_backup(State(app): State<App>, Json(request): Json<BackupRequest>
     if app.0.busy() {
         return error(StatusCode::CONFLICT, "Another job is running");
     }
+    let audio = match &request.soundtrack {
+        Some(id) => match app.0.soundtracks.lock().unwrap().remove(id) {
+            Some((audio, _)) => Some(audio),
+            None => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "The soundtrack upload has expired; choose it again",
+                )
+            }
+        },
+        None => None,
+    };
     let Some(pending) = app.0.uploads.lock().unwrap().remove(&request.upload) else {
         return error(
             StatusCode::NOT_FOUND,
@@ -610,7 +666,7 @@ async fn start_backup(State(app): State<App>, Json(request): Json<BackupRequest>
     let options = backup::VideoOptions {
         profile,
         fps: request.fps,
-        audio: None,
+        audio,
     };
     let reply = job.summary();
     tokio::task::spawn_blocking(move || {

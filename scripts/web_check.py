@@ -312,6 +312,32 @@ def round_trip(server, state, work):
     done = server.wait(job["id"])
     check(done["status"]["state"] == "cancelled", "a running job can be cancelled")
 
+    tone = os.path.join(work, "tone.wav")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=2", tone],
+                   check=True)
+    status, _, data = server.request("POST", "/api/soundtracks", open(tone, "rb").read(), CSRF)
+    check(status == 200, "a soundtrack uploads (into memory)")
+    status, _, staged = server.request("POST", "/api/uploads", framed([("song.txt", b"la la", None)]), CSRF)
+    status, _, job = server.request("POST", "/api/backups", {
+        "upload": staged["upload"], "soundtrack": data["soundtrack"], "passphrase": "long enough passphrase",
+        "resolution": "720p"}, CSRF)
+    done = server.wait(job["id"])
+    _, _, with_audio = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    probe_path = os.path.join(work, "with-audio.mp4")
+    open(probe_path, "wb").write(with_audio)
+    streams = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                              probe_path], capture_output=True, text=True).stdout.split()
+    check(done["status"]["state"] == "done" and streams == ["video", "audio"],
+          "a backup with a soundtrack has an audio track")
+    status, _, data = server.request("POST", "/api/soundtracks", b"not audio at all", CSRF)
+    status, _, staged = server.request("POST", "/api/uploads", framed([("x", b"y", None)]), CSRF)
+    _, _, job = server.request("POST", "/api/backups", {
+        "upload": staged["upload"], "soundtrack": data["soundtrack"], "passphrase": "long enough passphrase",
+        "resolution": "720p"}, CSRF)
+    done = server.wait(job["id"])
+    check(done["status"]["state"] == "failed" and "soundtrack" in done["status"]["error"],
+          "a soundtrack FFmpeg can't read fails the job with a clear message")
+
     videos = os.path.join(state, "videos")
     before = len(os.listdir(videos))
     status, _, _ = server.request("DELETE", f"/api/jobs/{single['id']}", headers=CSRF)

@@ -278,9 +278,16 @@ $("backup-form").addEventListener("submit", async (event) => {
       progress.value = total ? done / total : 0;
       status.textContent = `Uploading… ${Math.round((100 * done) / (total || 1))}%`;
     });
+    let soundtrack;
+    const audio = $("soundtrack").files[0];
+    if (audio) {
+      status.textContent = "Uploading the soundtrack…";
+      soundtrack = (await upload("/api/soundtracks", audio, () => {})).soundtrack;
+    }
     status.textContent = "Starting the backup…";
     await api("POST", "/api/backups", {
       upload: staged.upload,
+      soundtrack,
       passphrase,
       resolution,
       dense: dense === "dense",

@@ -7,7 +7,12 @@ use crate::{
 };
 use rand::{rngs::OsRng, RngCore};
 use std::{
-    io::{self, Write},
+    fs::File,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -44,11 +49,87 @@ pub fn check_soundtrack(audio: &Path) -> Result<()> {
     }
 }
 
+/// A soundtrack: a local file (CLI), or one held only in memory (web uploads).
+pub enum Audio {
+    Path(PathBuf),
+    /// A sealed memfd: never on disk. FFmpeg gets it as file descriptor 3.
+    Memory(OwnedFd),
+}
+
+/// The file descriptor a soundtrack held in memory has in FFmpeg.
+const AUDIO_FD: i32 = 3;
+
+impl Audio {
+    /// What FFmpeg opens, after checking a soundtrack file.
+    fn input(&self) -> Result<PathBuf> {
+        match self {
+            Audio::Path(path) => {
+                check_soundtrack(path)?;
+                Ok(path.canonicalize()?)
+            }
+            // A seekable path to the inherited memfd, as -stream_loop needs.
+            Audio::Memory(_) => Ok(PathBuf::from(format!("/proc/self/fd/{AUDIO_FD}"))),
+        }
+    }
+
+    /// Give FFmpeg a soundtrack held in memory as file descriptor 3.
+    fn attach(&self, command: &mut Command) {
+        if let Audio::Memory(fd) = self {
+            let raw = fd.as_raw_fd();
+            // SAFETY: runs in the child between fork and exec. dup2 and fcntl are
+            // async-signal-safe and only change the child's descriptor table. dup2 clears
+            // close-on-exec on the copy; if the memfd already is fd 3, clear it directly.
+            unsafe {
+                command.pre_exec(move || {
+                    let result = if raw == AUDIO_FD {
+                        libc::fcntl(raw, libc::F_SETFD, 0)
+                    } else {
+                        libc::dup2(raw, AUDIO_FD)
+                    };
+                    if result < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Audio::Path(path) => format!("{path:?}"),
+            Audio::Memory(_) => "the uploaded soundtrack".into(),
+        }
+    }
+}
+
+/// Keep an uploaded soundtrack in memory only: a memfd of at most `max` bytes, sealed so it
+/// can't change.
+pub fn memory_soundtrack(input: impl Read, max: u64) -> Result<Audio> {
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+    let fd = memfd_create(
+        "soundtrack",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let mut file = File::from(fd);
+    if io::copy(&mut input.take(max + 1), &mut file)? > max {
+        return Err("The soundtrack is too large".into());
+    }
+    fcntl_add_seals(
+        &file,
+        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+    )?;
+    Ok(Audio::Memory(file.into()))
+}
+
 /// Decode up to one second of the soundtrack. A file that yields almost no audio would
 /// make the looping encoder spin forever, so it is rejected before any work starts.
-pub fn probe_soundtrack(audio: &Path, ctx: &Ctx) -> Result<()> {
-    check_soundtrack(audio)?;
-    let mut child = Command::new("ffmpeg")
+pub fn probe_soundtrack(audio: &Audio, ctx: &Ctx) -> Result<()> {
+    let input = audio.input()?;
+    let mut command = Command::new("ffmpeg");
+    audio.attach(&mut command);
+    let mut child = command
         .args([
             "-nostdin",
             "-v",
@@ -59,7 +140,7 @@ pub fn probe_soundtrack(audio: &Path, ctx: &Ctx) -> Result<()> {
             AUDIO_FORMATS,
             "-i",
         ])
-        .arg(audio.canonicalize()?)
+        .arg(input)
         .args([
             "-map", "0:a:0", "-t", "1", "-ac", "1", "-ar", "8000", "-f", "u8", "pipe:1",
         ])
@@ -83,19 +164,23 @@ pub fn probe_soundtrack(audio: &Path, ctx: &Ctx) -> Result<()> {
         Outcome::Exited(status) if status.success() => {}
         Outcome::Exited(_) => {
             return Err(format!(
-                "Cannot read the soundtrack {audio:?} (see the FFmpeg message above). \
-                 Use a WAV, MP3, FLAC, M4A, AAC or Ogg file with an audio stream."
+                "Cannot read the soundtrack {} (see the FFmpeg message above). \
+                 Use a WAV, MP3, FLAC, M4A, AAC or Ogg file with an audio stream.",
+                audio.describe()
             )
             .into())
         }
         Outcome::Cancelled => return Err("Cancelled".into()),
-        _ => return Err(format!("Reading the soundtrack {audio:?} took too long").into()),
+        _ => {
+            return Err(format!("Reading the soundtrack {} took too long", audio.describe()).into())
+        }
     }
     read?;
     if samples.len() < MIN_AUDIO_BYTES {
         return Err(format!(
-            "The soundtrack {audio:?} has less than 0.1 seconds of audio. Choose a longer \
-             file or omit --audio."
+            "The soundtrack {} has less than 0.1 seconds of audio. Choose a longer \
+             file or leave it out.",
+            audio.describe()
         )
         .into());
     }
@@ -118,7 +203,7 @@ pub fn estimated_video_size(profile: &Profile, size: u64) -> u64 {
 /// overwritten. `write_stream` writes the stream.
 pub fn encode(
     output: &Path,
-    audio: Option<&Path>,
+    audio: Option<&Audio>,
     fps: u32,
     profile: Profile,
     size: u64,
@@ -154,7 +239,8 @@ pub fn encode(
         "pipe:0",
     ]);
     if let Some(audio) = audio {
-        check_soundtrack(audio)?;
+        let input = audio.input()?;
+        audio.attach(&mut ffmpeg);
         let duration = frame_count as f64 / f64::from(fps);
         ffmpeg
             .args([
@@ -166,7 +252,7 @@ pub fn encode(
                 "-1",
                 "-i",
             ])
-            .arg(audio.canonicalize()?)
+            .arg(input)
             .args([
                 "-map",
                 "0:v:0",

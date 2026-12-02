@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use zeroize::Zeroizing;
 
@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 pub struct VideoOptions {
     pub profile: Profile,
     pub fps: u32,
-    pub audio: Option<PathBuf>,
+    pub audio: Option<compress::Audio>,
 }
 
 /// Room to reserve for the archive of `bytes` of files in `entries` files and folders:
@@ -35,7 +35,7 @@ pub fn write_video(
 ) -> Result<()> {
     compress::encode(
         output,
-        options.audio.as_deref(),
+        options.audio.as_ref(),
         options.fps,
         options.profile,
         encryption::v3_size(zip_size)?,

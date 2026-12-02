@@ -18,6 +18,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ghash = { version = "0.5", features = ["zeroize"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
+libc = "0.2"
 polyval = { version = "0.6", features = ["zeroize"] }
 rand = "0.8"
 rpassword = "7"

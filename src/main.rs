@@ -230,6 +230,7 @@ fn run() -> Result<()> {
             let output = compress::output_path(&file, output.as_deref())?;
             check_new_path(&output, "output video")?;
             let temp_dir = temp_folder(temp_dir)?;
+            let audio = audio.map(compress::Audio::Path);
             if let Some(audio) = &audio {
                 compress::probe_soundtrack(audio, &ctx)?;
             }

@@ -187,6 +187,10 @@ pub fn back_up(
     if let Some(notice) = crate::short_passphrase_notice(&passphrase) {
         ctx.notify(notice);
     }
+    if let Some(audio) = &options.audio {
+        job.set_phase("Checking the soundtrack");
+        crate::compress::probe_soundtrack(audio, ctx)?;
+    }
     job.set_phase("Encoding the video");
     let size = archive.len();
     backup::write_video(archive, size, &video, &options, &passphrase, ctx)?;
