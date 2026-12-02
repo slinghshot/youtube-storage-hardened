@@ -32,10 +32,11 @@ pub fn output_path(file: &Path, destination: Option<&Path>) -> Result<PathBuf> {
     Ok(PathBuf::from(name))
 }
 
+/// The soundtrack must be a regular file, or a link to one.
 pub fn check_soundtrack(audio: &Path) -> Result<()> {
-    match audio.symlink_metadata() {
+    match audio.metadata() {
         Ok(metadata) if metadata.is_file() => Ok(()),
-        Ok(_) => Err(format!("The soundtrack {audio:?} must be a local regular file").into()),
+        Ok(_) => Err(format!("The soundtrack {audio:?} must be a regular file").into()),
         Err(error) => Err(format!("Cannot open the soundtrack {audio:?}: {error}").into()),
     }
 }
@@ -315,6 +316,26 @@ mod tests {
             Ok(())
         })?;
         Ok(frames.output)
+    }
+
+    #[test]
+    fn soundtrack_may_be_a_link_to_a_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("tone.wav");
+        std::fs::write(&file, b"RIFF")?;
+        let link = temp.path().join("link.wav");
+        std::os::unix::fs::symlink(&file, &link)?;
+        check_soundtrack(&link)?;
+        let folder = temp.path().join("folder.wav");
+        std::os::unix::fs::symlink(temp.path(), &folder)?;
+        assert!(check_soundtrack(&folder).is_err());
+        let dangling = temp.path().join("dangling.wav");
+        std::os::unix::fs::symlink(temp.path().join("missing"), &dangling)?;
+        assert!(check_soundtrack(&dangling)
+            .unwrap_err()
+            .to_string()
+            .contains("Cannot open"));
+        Ok(())
     }
 
     #[test]
