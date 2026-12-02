@@ -54,8 +54,8 @@ fn request_cancel() {
     });
 }
 
-/// Cancel the CLI on Ctrl-C or a termination signal (the desktop interface's Cancel sends
-/// SIGTERM). Only the CLI installs this: it may exit the process.
+/// Cancel the CLI on Ctrl-C or a termination signal. Only the CLI installs this: it may
+/// exit the process.
 pub fn install_cancel_handler() {
     let _ = ctrlc::set_handler(request_cancel);
 }

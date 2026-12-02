@@ -27,7 +27,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Back up a file or folder as encrypted black-and-white video frames, and restore it.
 ///
-/// Run with no command to open the desktop interface.
+/// Run `youtube-storage web` to use it from a browser on your network instead.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -39,8 +39,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Open the desktop interface
-    Gui,
     /// Serve the web interface on the home network (set a login password first)
     Web {
         /// Address and port to listen on
@@ -177,14 +175,9 @@ fn run() -> Result<()> {
         progress: &progress,
     };
     let piped = cli.passphrase_stdin;
-    let command = match cli.command {
-        Some(command) => command,
-        // Without a desktop session the GUI can't open, so show the commands instead.
-        None if !display_available() => {
-            Cli::command().print_help()?;
-            return Ok(());
-        }
-        None => Commands::Gui,
+    let Some(command) = cli.command else {
+        Cli::command().print_help()?;
+        return Ok(());
     };
     match command {
         Commands::Web {
@@ -202,19 +195,6 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             web::serve(listen)
-        }
-        Commands::Gui => {
-            let status = std::process::Command::new("python3")
-                .args(["-I", "-c", include_str!("gui.py")])
-                .arg(std::env::current_exe()?)
-                .status()
-                .map_err(|e| format!("Could not launch Python. Install Python 3 with Tk: {e}"))?;
-            if !status.success() {
-                return Err(
-                    "GUI failed to start. Check Python 3, Tk and the desktop display.".into(),
-                );
-            }
-            Ok(())
         }
         Commands::Compress {
             file,
@@ -300,13 +280,6 @@ fn run() -> Result<()> {
             )
         }
     }
-}
-
-fn display_available() -> bool {
-    cfg!(target_os = "macos")
-        || ["DISPLAY", "WAYLAND_DISPLAY"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 fn parent_of(path: &Path) -> &Path {
