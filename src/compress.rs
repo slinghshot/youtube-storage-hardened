@@ -1,7 +1,8 @@
 use crate::{
+    ctx::Ctx,
     frames,
     layout::{self, Profile},
-    process::{Limits, Outcome, Watchdog, CANCELLED},
+    process::{Limits, Outcome, Stderr, Watchdog},
     Result,
 };
 use rand::{rngs::OsRng, RngCore};
@@ -45,7 +46,7 @@ pub fn check_soundtrack(audio: &Path) -> Result<()> {
 
 /// Decode up to one second of the soundtrack. A file that yields almost no audio would
 /// make the looping encoder spin forever, so it is rejected before any work starts.
-pub fn probe_soundtrack(audio: &Path) -> Result<()> {
+pub fn probe_soundtrack(audio: &Path, ctx: &Ctx) -> Result<()> {
     check_soundtrack(audio)?;
     let mut child = Command::new("ffmpeg")
         .args([
@@ -64,17 +65,21 @@ pub fn probe_soundtrack(audio: &Path) -> Result<()> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().unwrap();
+    let stderr = Stderr::capture(&mut child);
     let limits = Limits {
         total: Some(Duration::from_secs(10)),
         stall: None,
     };
-    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let watchdog = Watchdog::start(child, limits, ctx.cancel.clone());
     let mut samples = Vec::new();
     let read = io::Read::read_to_end(&mut stdout, &mut samples);
     drop(stdout);
-    match watchdog.finish(Duration::from_secs(5))? {
+    let outcome = watchdog.finish(Duration::from_secs(5))?;
+    stderr.report(ctx);
+    match outcome {
         Outcome::Exited(status) if status.success() => {}
         Outcome::Exited(_) => {
             return Err(format!(
@@ -117,6 +122,7 @@ pub fn encode(
     fps: u32,
     profile: Profile,
     size: u64,
+    ctx: &Ctx,
     write_stream: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let frame_count = profile.frames_for(size);
@@ -195,16 +201,23 @@ pub fn encode(
         ])
         .arg(temp.path().canonicalize()?)
         .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     let stdin = child.stdin.take().unwrap();
+    let stderr = Stderr::capture(&mut child);
     let limits = Limits {
         total: None,
         stall: Some(STALL),
     };
-    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let watchdog = Watchdog::start(child, limits, ctx.cancel.clone());
     let mut stream_id = [0; 4];
     OsRng.try_fill_bytes(&mut stream_id)?;
-    let mut writer = StreamWriter::new(profile, stream_id, size, stdin, Some(&watchdog));
+    ctx.progress.start(frame_count);
+    let on_frame = || {
+        watchdog.progress();
+        ctx.progress.advance();
+    };
+    let mut writer = StreamWriter::new(profile, stream_id, size, stdin, &on_frame);
     let result = (|| -> Result<()> {
         write_stream(&mut writer)?;
         writer.finish()?;
@@ -220,11 +233,12 @@ pub fn encode(
     let outcome = if result.is_ok() {
         watchdog.finish(EXIT_GRACE)?
     } else if pipe_closed {
-        // FFmpeg stopped reading; its exit status (and stderr above) explain why.
+        // FFmpeg stopped reading; its exit status (and its messages) explain why.
         watchdog.finish(Duration::from_secs(10))?
     } else {
         watchdog.abort()?
     };
+    stderr.report(ctx);
     match (result, outcome) {
         (_, Outcome::Cancelled) => return Err("Cancelled".into()),
         (_, Outcome::Stalled) => {
@@ -248,7 +262,6 @@ pub fn encode(
         }
     }
     temp.persist_noclobber(output)?;
-    println!("Created {}", output.display());
     Ok(())
 }
 
@@ -256,7 +269,8 @@ pub fn encode(
 struct StreamWriter<'a, W> {
     encoder: Option<layout::Encoder>,
     output: W,
-    watchdog: Option<&'a Watchdog>,
+    /// Called after each frame (stall timer, progress).
+    on_frame: &'a dyn Fn(),
     cells: Vec<u8>,
 }
 
@@ -266,27 +280,25 @@ impl<'a, W: Write> StreamWriter<'a, W> {
         stream_id: [u8; 4],
         size: u64,
         output: W,
-        watchdog: Option<&'a Watchdog>,
+        on_frame: &'a dyn Fn(),
     ) -> Self {
         Self {
             encoder: Some(layout::Encoder::new(profile, stream_id, size)),
             output,
-            watchdog,
+            on_frame,
             cells: Vec::new(),
         }
     }
 
     fn emit(
         output: &mut W,
-        watchdog: Option<&Watchdog>,
+        on_frame: &dyn Fn(),
         cells: &mut Vec<u8>,
         frame: &[u8],
     ) -> io::Result<()> {
         frames::render(frame, cells);
         output.write_all(cells)?;
-        if let Some(watchdog) = watchdog {
-            watchdog.progress();
-        }
+        on_frame();
         Ok(())
     }
 
@@ -296,8 +308,8 @@ impl<'a, W: Write> StreamWriter<'a, W> {
             .encoder
             .take()
             .ok_or_else(|| io::Error::other("finished twice"))?;
-        let (output, watchdog, cells) = (&mut self.output, self.watchdog, &mut self.cells);
-        encoder.finish(&mut |frame| Self::emit(output, watchdog, cells, frame))
+        let (output, on_frame, cells) = (&mut self.output, self.on_frame, &mut self.cells);
+        encoder.finish(&mut |frame| Self::emit(output, on_frame, cells, frame))
     }
 }
 
@@ -307,9 +319,9 @@ impl<W: Write> Write for StreamWriter<'_, W> {
             .encoder
             .as_mut()
             .ok_or_else(|| io::Error::other("finished"))?;
-        let (output, watchdog, cells) = (&mut self.output, self.watchdog, &mut self.cells);
+        let (output, on_frame, cells) = (&mut self.output, self.on_frame, &mut self.cells);
         encoder.write(data, &mut |frame| {
-            Self::emit(output, watchdog, cells, frame)
+            Self::emit(output, on_frame, cells, frame)
         })?;
         Ok(data.len())
     }
@@ -327,7 +339,7 @@ mod tests {
 
     /// Write a stream through StreamWriter and return the pixels FFmpeg would receive.
     fn render_stream(stream: &[u8], claimed: u64) -> io::Result<Vec<u8>> {
-        let mut writer = StreamWriter::new(TEST, [1, 2, 3, 4], claimed, Vec::new(), None);
+        let mut writer = StreamWriter::new(TEST, [1, 2, 3, 4], claimed, Vec::new(), &|| {});
         writer.write_all(stream)?;
         writer.finish()?;
         Ok(writer.output)
