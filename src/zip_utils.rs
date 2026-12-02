@@ -1,5 +1,6 @@
 use crate::{
-    process::{Busy, CancelReader, CANCELLED},
+    ctx::{CancelToken, Ctx, Notice, SHOWN},
+    process::{Busy, CancelReader},
     space, Result,
 };
 use cap_std::{ambient_authority, fs::Dir};
@@ -8,7 +9,6 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
@@ -142,30 +142,17 @@ pub struct Scan {
     pub skipped_examples: Vec<PathBuf>,
 }
 
-/// How many skipped paths a warning lists.
-const SHOWN: usize = 20;
-
 impl Scan {
-    /// Tell the user which links and special files the backup leaves out.
-    pub fn report_skipped(&self) {
-        if self.skipped == 0 {
-            return;
-        }
-        let noun = if self.skipped == 1 {
-            "link or special file"
-        } else {
-            "links and special files"
-        };
-        eprintln!(
-            "Warning: skipped {} {noun}; only regular files and folders are backed up:",
-            self.skipped
-        );
-        for path in &self.skipped_examples {
-            eprintln!("  {path:?}");
-        }
-        if self.skipped > SHOWN {
-            eprintln!("  ...and {} more", self.skipped - SHOWN);
-        }
+    /// The links and special files the backup leaves out, if any.
+    pub fn skipped_notice(&self) -> Option<Notice> {
+        (self.skipped > 0).then(|| Notice::SkippedFiles {
+            count: self.skipped,
+            examples: self
+                .skipped_examples
+                .iter()
+                .map(|path| format!("{path:?}"))
+                .collect(),
+        })
     }
 }
 
@@ -200,7 +187,12 @@ pub fn scan(input: &Path, max_entries: usize) -> Result<Scan> {
     Ok(scan)
 }
 
-pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<File> {
+pub fn create_zip(
+    input: &Path,
+    max_entries: usize,
+    temp_dir: &Path,
+    cancel: &CancelToken,
+) -> Result<File> {
     let Source {
         meta,
         absolute,
@@ -242,7 +234,7 @@ pub fn create_zip(input: &Path, max_entries: usize, temp_dir: &Path) -> Result<F
             return Err(format!("Cannot back up {path:?}: it is no longer a regular file").into());
         }
         writer.start_file(name, entry_options(options.large_file(true), &metadata)?)?;
-        io::copy(&mut &file, &mut writer)
+        io::copy(&mut CancelReader(&file, cancel), &mut writer)
             .map_err(|error| format!("Cannot read {path:?}: {error}"))?;
     }
     let mut file = writer.finish()?;
@@ -257,6 +249,7 @@ pub fn restore(
     max_bytes: u64,
     legacy: bool,
     max_entries: usize,
+    ctx: &Ctx,
 ) -> Result<()> {
     // Read the count before ZipArchive builds its in-memory directory index.
     let count = zip::unstable::read::ZipIterable::try_new(&mut data, Default::default())?.len();
@@ -289,7 +282,7 @@ pub fn restore(
         .create(output)
         .map_err(|error| format!("Cannot create the restore folder {output:?}: {error}"))?;
     // Own only the newly created directory. Roll it back on any extraction error.
-    if let Err(error) = extract_entries(archive, output, password, max_bytes, legacy) {
+    if let Err(error) = extract_entries(archive, output, password, max_bytes, legacy, ctx) {
         if let Err(cleanup) = fs::remove_dir_all(output) {
             return Err(format!(
                 "{error}. The partial restore in {output:?} could not be removed ({cleanup}); \
@@ -360,15 +353,14 @@ fn extract_entries(
     password: Option<&str>,
     mut remaining: u64,
     legacy: bool,
+    ctx: &Ctx,
 ) -> Result<()> {
     let _busy = Busy::new();
     let mut skipped = Vec::new();
     // Folder times are set after extraction, since adding files to a folder changes its time.
     let mut folder_times = Vec::new();
     for i in 0..archive.len() {
-        if CANCELLED.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
-        }
+        ctx.cancel.check()?;
         let mut entry = match password {
             Some(s) => archive.by_index_decrypt(i, s.as_bytes())?,
             None => archive.by_index(i)?,
@@ -421,7 +413,10 @@ fn extract_entries(
             .open(&path)
             .map_err(|error| format!("Cannot create {path:?}: {error}"))?;
         let copied = io::copy(
-            &mut CancelReader(entry.by_ref().take(remaining.saturating_add(1))),
+            &mut CancelReader(
+                entry.by_ref().take(remaining.saturating_add(1)),
+                &ctx.cancel,
+            ),
             &mut target,
         )?;
         if copied != entry.size() {
@@ -442,16 +437,10 @@ fn extract_entries(
             .map_err(|error| format!("Cannot set the time of {path:?}: {error}"))?;
     }
     if !skipped.is_empty() {
-        eprintln!(
-            "Warning: skipped {} entries from the legacy backup:",
-            skipped.len()
-        );
-        for entry in skipped.iter().take(20) {
-            eprintln!("  {entry}");
-        }
-        if skipped.len() > 20 {
-            eprintln!("  ...and {} more", skipped.len() - 20);
-        }
+        ctx.notify(Notice::SkippedLegacyEntries {
+            count: skipped.len(),
+            examples: skipped.into_iter().take(SHOWN).collect(),
+        });
     }
     Ok(())
 }
@@ -466,9 +455,23 @@ mod tests {
         let source = temp.path().join("source");
         fs::create_dir(&source)?;
         fs::write(source.join("notes"), b"test")?;
-        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let archive = create_zip(
+            &source,
+            MAX_ENTRIES,
+            &std::env::temp_dir(),
+            &CancelToken::default(),
+        )?;
         let limited = temp.path().join("limited");
-        assert!(restore(archive.try_clone()?, &limited, None, 3, false, MAX_ENTRIES).is_err());
+        assert!(restore(
+            archive.try_clone()?,
+            &limited,
+            None,
+            3,
+            false,
+            MAX_ENTRIES,
+            &crate::ctx::quiet()
+        )
+        .is_err());
         assert!(!limited.exists());
         let out = temp.path().join("restore");
         restore(
@@ -478,9 +481,19 @@ mod tests {
             u64::MAX,
             false,
             MAX_ENTRIES,
+            &crate::ctx::quiet(),
         )?;
         assert_eq!(fs::read(out.join("source/notes"))?, b"test");
-        assert!(restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES).is_err());
+        assert!(restore(
+            archive,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            MAX_ENTRIES,
+            &crate::ctx::quiet()
+        )
+        .is_err());
         Ok(())
     }
 
@@ -500,9 +513,22 @@ mod tests {
         for (path, secs) in times {
             File::open(source.join(path))?.set_modified(UNIX_EPOCH + Duration::from_secs(secs))?;
         }
-        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let archive = create_zip(
+            &source,
+            MAX_ENTRIES,
+            &std::env::temp_dir(),
+            &CancelToken::default(),
+        )?;
         let out = temp.path().join("out");
-        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        restore(
+            archive,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            MAX_ENTRIES,
+            &crate::ctx::quiet(),
+        )?;
         let restored = out.join("source");
         for (path, secs) in times {
             let modified = fs::metadata(restored.join(path))?.modified()?;
@@ -522,7 +548,15 @@ mod tests {
         writer.start_file("tool", SimpleFileOptions::default().unix_permissions(0o755))?;
         let temp = tempfile::tempdir()?;
         let out = temp.path().join("out");
-        restore(writer.finish()?, &out, None, u64::MAX, true, MAX_ENTRIES)?;
+        restore(
+            writer.finish()?,
+            &out,
+            None,
+            u64::MAX,
+            true,
+            MAX_ENTRIES,
+            &crate::ctx::quiet(),
+        )?;
         assert_eq!(
             fs::metadata(out.join("tool"))?.permissions().mode() & 0o777,
             0o600
@@ -545,9 +579,22 @@ mod tests {
         let found = scan(&source, MAX_ENTRIES)?;
         assert_eq!((found.entries, found.skipped), (2, 3));
         assert!(found.skipped_examples.contains(&source.join("alias")));
-        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let archive = create_zip(
+            &source,
+            MAX_ENTRIES,
+            &std::env::temp_dir(),
+            &CancelToken::default(),
+        )?;
         let out = temp.path().join("out");
-        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        restore(
+            archive,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            MAX_ENTRIES,
+            &crate::ctx::quiet(),
+        )?;
         let restored: Vec<_> = walkdir::WalkDir::new(&out)
             .min_depth(1)
             .into_iter()
@@ -584,7 +631,15 @@ mod tests {
             "clash",
             "clash/inner.txt",
         ];
-        restore(archive(&names)?, &out, None, u64::MAX, true, MAX_ENTRIES)?;
+        restore(
+            archive(&names)?,
+            &out,
+            None,
+            u64::MAX,
+            true,
+            MAX_ENTRIES,
+            &crate::ctx::quiet(),
+        )?;
         for (path, content) in [
             ("docs/file1.txt", "docs\\file1.txt"),
             ("notes.txt", "./notes.txt"),
@@ -613,6 +668,7 @@ mod tests {
             u64::MAX,
             false,
             MAX_ENTRIES,
+            &crate::ctx::quiet(),
         )
         .unwrap_err()
         .to_string();
@@ -639,9 +695,22 @@ mod tests {
         for name in names {
             fs::write(source.join(name), name)?;
         }
-        let archive = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())?;
+        let archive = create_zip(
+            &source,
+            MAX_ENTRIES,
+            &std::env::temp_dir(),
+            &CancelToken::default(),
+        )?;
         let out = temp.path().join("out");
-        restore(archive, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+        restore(
+            archive,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            MAX_ENTRIES,
+            &crate::ctx::quiet(),
+        )?;
         for name in names {
             assert_eq!(fs::read_to_string(out.join("source").join(name))?, name);
         }
@@ -663,9 +732,17 @@ mod tests {
         ] {
             let temp = tempfile::tempdir()?;
             let out = temp.path().join("out");
-            let error = restore(archive(&[name])?, &out, None, u64::MAX, false, MAX_ENTRIES)
-                .unwrap_err()
-                .to_string();
+            let error = restore(
+                archive(&[name])?,
+                &out,
+                None,
+                u64::MAX,
+                false,
+                MAX_ENTRIES,
+                &crate::ctx::quiet(),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(error.contains("Unsafe path"), "{name}: {error}");
             assert!(!out.exists());
         }
@@ -683,6 +760,7 @@ mod tests {
             u64::MAX,
             true,
             MAX_ENTRIES,
+            &crate::ctx::quiet(),
         )?;
         assert!(out.join("kernel/aux.c").is_file());
         assert!(out.join("notes: draft.txt").is_file());
@@ -704,7 +782,15 @@ mod tests {
         for count in [65_535, 65_536] {
             let temp = tempfile::tempdir()?;
             let out = temp.path().join("out");
-            restore(numbered(count)?, &out, None, u64::MAX, false, MAX_ENTRIES)?;
+            restore(
+                numbered(count)?,
+                &out,
+                None,
+                u64::MAX,
+                false,
+                MAX_ENTRIES,
+                &crate::ctx::quiet(),
+            )?;
             assert_eq!(fs::read_dir(&out)?.count(), count);
         }
         Ok(())
@@ -714,7 +800,16 @@ mod tests {
     fn restore_enforces_the_entry_limit() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let out = temp.path().join("out");
-        let error = restore(numbered(11)?, &out, None, u64::MAX, false, 10).unwrap_err();
+        let error = restore(
+            numbered(11)?,
+            &out,
+            None,
+            u64::MAX,
+            false,
+            10,
+            &crate::ctx::quiet(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("--max-entries"), "{error}");
         assert!(!out.exists());
         Ok(())
@@ -731,7 +826,7 @@ mod tests {
         assert_eq!((found.entries, found.bytes), (4, 8));
         let error = scan(&source, 3).unwrap_err().to_string();
         assert!(error.contains("more than 3 files and folders"), "{error}");
-        assert!(create_zip(&source, 3, &std::env::temp_dir()).is_err());
+        assert!(create_zip(&source, 3, &std::env::temp_dir(), &CancelToken::default()).is_err());
         Ok(())
     }
 
@@ -741,9 +836,14 @@ mod tests {
         let source = temp.path().join("source");
         fs::create_dir_all(source.join("deep"))?;
         fs::write(source.join("deep").join("back\\slash"), b"x")?;
-        let error = create_zip(&source, MAX_ENTRIES, &std::env::temp_dir())
-            .unwrap_err()
-            .to_string();
+        let error = create_zip(
+            &source,
+            MAX_ENTRIES,
+            &std::env::temp_dir(),
+            &CancelToken::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("deep/back\\\\slash") && error.contains("backslash"),
             "{error}"

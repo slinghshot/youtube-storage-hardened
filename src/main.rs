@@ -1,5 +1,6 @@
 mod compress;
 mod constants;
+mod ctx;
 mod decompress;
 mod encryption;
 mod frames;
@@ -103,15 +104,9 @@ const RECOMMENDED_PASSPHRASE: usize = 12;
 
 /// The warning for a new backup's passphrase, if it is short. The video may be public, so
 /// anyone can try to guess the passphrase offline.
-fn short_passphrase_warning(secret: &str) -> Option<String> {
+fn short_passphrase_warning(secret: &str) -> Option<ctx::Notice> {
     let length = secret.chars().count();
-    (length < RECOMMENDED_PASSPHRASE).then(|| {
-        format!(
-            "Warning: the passphrase has only {length} characters. Anyone who downloads the \
-             video can try to guess it offline; use at least {RECOMMENDED_PASSPHRASE}, for \
-             example several random words."
-        )
-    })
+    (length < RECOMMENDED_PASSPHRASE).then_some(ctx::Notice::ShortPassphrase { length })
 }
 
 fn password(prompt: &str, piped: bool) -> Result<Zeroizing<String>> {
@@ -169,6 +164,13 @@ fn v2_candidates(secret: &str) -> [Zeroizing<String>; 3] {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    let progress = ctx::Progress::default();
+    let print = |notice: ctx::Notice| eprintln!("{notice}");
+    let ctx = ctx::Ctx {
+        cancel: process::CLI_CANCEL.clone(),
+        notice: &print,
+        progress: &progress,
+    };
     let piped = cli.passphrase_stdin;
     let command = match cli.command {
         Some(command) => command,
@@ -208,10 +210,12 @@ fn run() -> Result<()> {
             check_new_path(&output, "output video")?;
             let temp_dir = temp_folder(temp_dir)?;
             if let Some(audio) = &audio {
-                compress::probe_soundtrack(audio)?;
+                compress::probe_soundtrack(audio, &ctx)?;
             }
             let scan = zip_utils::scan(&file, constants::MAX_ENTRIES)?;
-            scan.report_skipped();
+            if let Some(notice) = scan.skipped_notice() {
+                ctx.notify(notice);
+            }
             check_temp_outside(&temp_dir, &file)?;
             // Deflate barely grows incompressible data; allow 1% plus per-entry headers.
             let archive = scan.bytes + scan.bytes / 100 + scan.entries as u64 * 512 + (1 << 20);
@@ -223,9 +227,9 @@ fn run() -> Result<()> {
                 return Err("Passphrases differ".into());
             }
             if let Some(warning) = short_passphrase_warning(&secret) {
-                eprintln!("{warning}");
+                ctx.notify(warning);
             }
-            let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir)?;
+            let zip = zip_utils::create_zip(&file, constants::MAX_ENTRIES, &temp_dir, &ctx.cancel)?;
             let size = zip.metadata()?.len();
             compress::encode(
                 &output,
@@ -233,8 +237,11 @@ fn run() -> Result<()> {
                 fps,
                 profile,
                 encryption::v3_size(size)?,
+                &ctx,
                 |output| encryption::encrypt_v3(zip, size, &secret, output),
-            )
+            )?;
+            println!("Created {}", output.display());
+            Ok(())
         }
         Commands::Decompress {
             file,
@@ -250,7 +257,7 @@ fn run() -> Result<()> {
             let temp_dir = temp_folder(temp_dir)?;
             let mut zip = tempfile::tempfile_in(&temp_dir)?;
             let authenticated =
-                decompress::decode(&file, decode_timeout_secs, |size, input, control| {
+                decompress::decode(&file, decode_timeout_secs, &ctx, |size, input, control| {
                     let mut magic = [0; 8];
                     input.read_exact(&mut magic)?;
                     let format = classify(&magic, legacy)?;
@@ -322,6 +329,7 @@ fn run() -> Result<()> {
                 } else {
                     constants::LEGACY_MAX_ENTRIES
                 }),
+                &ctx,
             )
         }
     }
@@ -422,7 +430,7 @@ fn main() {
     process::install_cancel_handler();
     if let Err(error) = run() {
         eprintln!("Error: {error}");
-        let cancelled = process::CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
+        let cancelled = process::CLI_CANCEL.is_cancelled();
         std::process::exit(if cancelled { 130 } else { 1 });
     }
 }

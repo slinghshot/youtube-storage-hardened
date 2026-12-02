@@ -1,25 +1,27 @@
 //! Supervises an FFmpeg child: an optional total deadline, stall detection,
-//! cancellation, and whether the child exited on its own or was killed.
+//! cancellation, and whether the child exited on its own or was killed. Also the CLI's
+//! Ctrl-C handling.
 
+use crate::ctx::CancelToken;
 use std::{
     io,
     process::{Child, ExitStatus},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
-        Arc,
+        Arc, LazyLock,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-/// Set by the Ctrl-C/termination handler. Supervised children are killed when it is set.
-pub static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The CLI's cancellation, set by Ctrl-C or a termination signal.
+pub static CLI_CANCEL: LazyLock<CancelToken> = LazyLock::new(CancelToken::default);
 /// Number of running sections that stop cleanly on cancellation.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Marks a section that notices `CANCELLED` and cleans up (kills FFmpeg, removes
-/// partial output). Outside such sections a cancel request exits immediately.
+/// Marks a section that notices cancellation and cleans up (kills FFmpeg, removes
+/// partial output). Outside such sections a CLI cancel request exits immediately.
 pub struct Busy(());
 
 impl Busy {
@@ -38,7 +40,9 @@ impl Drop for Busy {
 /// Let the running section clean up and exit. A second request, or one while nothing can
 /// clean up, exits at once.
 fn request_cancel() {
-    if CANCELLED.swap(true, Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst) == 0 {
+    let repeated = CLI_CANCEL.is_cancelled();
+    CLI_CANCEL.cancel();
+    if repeated || ACTIVE.load(Ordering::SeqCst) == 0 {
         eprintln!("Cancelled");
         std::process::exit(130);
     }
@@ -50,19 +54,18 @@ fn request_cancel() {
     });
 }
 
-/// Cancel on Ctrl-C or a termination signal (the desktop interface's Cancel sends SIGTERM).
+/// Cancel the CLI on Ctrl-C or a termination signal (the desktop interface's Cancel sends
+/// SIGTERM). Only the CLI installs this: it may exit the process.
 pub fn install_cancel_handler() {
     let _ = ctrlc::set_handler(request_cancel);
 }
 
-/// A reader that fails once cancellation has been requested.
-pub struct CancelReader<R>(pub R);
+/// A reader that fails once its token is cancelled.
+pub struct CancelReader<'a, R>(pub R, pub &'a CancelToken);
 
-impl<R: io::Read> io::Read for CancelReader<R> {
+impl<R: io::Read> io::Read for CancelReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if CANCELLED.load(Ordering::Relaxed) {
-            return Err(io::Error::other("Cancelled"));
-        }
+        self.1.check()?;
         self.0.read(buffer)
     }
 }
@@ -106,14 +109,14 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    pub fn start(child: Child, limits: Limits, cancelled: &'static AtomicBool) -> Self {
+    pub fn start(child: Child, limits: Limits, cancelled: CancelToken) -> Self {
         let (events, receiver) = mpsc::channel();
         let progress = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&progress);
         let busy = Busy::new();
         let thread = std::thread::spawn(move || {
             let _busy = busy;
-            supervise(child, limits, cancelled, &counter, receiver)
+            supervise(child, limits, &cancelled, &counter, receiver)
         });
         Self {
             events: Some(events),
@@ -191,7 +194,7 @@ fn stop(child: &mut Child, outcome: Outcome) -> io::Result<Outcome> {
 fn supervise(
     mut child: Child,
     limits: Limits,
-    cancelled: &AtomicBool,
+    cancelled: &CancelToken,
     progress: &AtomicU64,
     events: mpsc::Receiver<Event>,
 ) -> io::Result<Outcome> {
@@ -220,7 +223,7 @@ fn supervise(
                     if let Some(status) = child.try_wait()? {
                         return Ok(Outcome::Exited(status));
                     }
-                    if cancelled.load(Ordering::Relaxed) {
+                    if cancelled.is_cancelled() {
                         return stop(&mut child, Outcome::Cancelled);
                     }
                     std::thread::sleep(
@@ -232,7 +235,7 @@ fn supervise(
             Err(RecvTimeoutError::Disconnected) => return stop(&mut child, Outcome::Killed),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.is_cancelled() {
             return stop(&mut child, Outcome::Cancelled);
         }
         let count = progress.load(Ordering::Relaxed);
@@ -256,8 +259,6 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
-
     fn sleeper() -> Child {
         Command::new("sleep").arg("30").spawn().unwrap()
     }
@@ -268,7 +269,7 @@ mod tests {
             total: Some(Duration::from_millis(300)),
             stall: None,
         };
-        let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
+        let watchdog = Watchdog::start(sleeper(), limits, CancelToken::default());
         // Generous margins: the supervisor thread may be starved on a loaded machine.
         std::thread::sleep(Duration::from_millis(2000));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::TimedOut));
@@ -280,7 +281,7 @@ mod tests {
             total: None,
             stall: Some(Duration::from_millis(400)),
         };
-        let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
+        let watchdog = Watchdog::start(sleeper(), limits, CancelToken::default());
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(150));
             watchdog.progress();
@@ -295,7 +296,7 @@ mod tests {
             total: Some(Duration::from_millis(600)),
             stall: Some(Duration::from_millis(600)),
         };
-        let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
+        let watchdog = Watchdog::start(sleeper(), limits, CancelToken::default());
         watchdog.pause();
         std::thread::sleep(Duration::from_millis(1500));
         watchdog.resume();
@@ -308,7 +309,7 @@ mod tests {
             total: Some(Duration::from_millis(600)),
             stall: None,
         };
-        let watchdog = Watchdog::start(sleeper(), limits, &NOT_CANCELLED);
+        let watchdog = Watchdog::start(sleeper(), limits, CancelToken::default());
         watchdog.set_total(None);
         std::thread::sleep(Duration::from_millis(1500));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::Killed));
@@ -317,7 +318,7 @@ mod tests {
     #[test]
     fn reports_own_exit_status() {
         let child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
-        let watchdog = Watchdog::start(child, Limits::default(), &NOT_CANCELLED);
+        let watchdog = Watchdog::start(child, Limits::default(), CancelToken::default());
         match watchdog.finish(Duration::from_secs(5)).unwrap() {
             Outcome::Exited(status) => assert_eq!(status.code(), Some(3)),
             other => panic!("unexpected {other:?}"),
@@ -326,9 +327,9 @@ mod tests {
 
     #[test]
     fn cancellation_kills() {
-        static CANCEL: AtomicBool = AtomicBool::new(false);
-        let watchdog = Watchdog::start(sleeper(), Limits::default(), &CANCEL);
-        CANCEL.store(true, Ordering::Relaxed);
+        let cancel = CancelToken::default();
+        let watchdog = Watchdog::start(sleeper(), Limits::default(), cancel.clone());
+        cancel.cancel();
         std::thread::sleep(Duration::from_millis(1500));
         assert!(matches!(watchdog.abort().unwrap(), Outcome::Cancelled));
     }

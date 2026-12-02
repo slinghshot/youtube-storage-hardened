@@ -1,8 +1,10 @@
 use crate::{
     constants::*,
+    ctx::{Ctx, Notice},
     frames::{Detector, Sampler, Y4m, MAX_PIXELS},
+    layout::Stats,
     layout::{Damage, Decoder, Profile, PROFILES},
-    process::{Limits, Outcome, Watchdog, CANCELLED},
+    process::{Limits, Outcome, Watchdog},
     space, Result,
 };
 use std::{
@@ -74,7 +76,7 @@ impl Probe {
     }
 }
 
-fn probe(file: &Path) -> Option<Probe> {
+fn probe(file: &Path, ctx: &Ctx) -> Option<Probe> {
     let mut child = Command::new("ffprobe")
         .args([
             "-v",
@@ -101,7 +103,7 @@ fn probe(file: &Path) -> Option<Probe> {
         total: Some(Duration::from_secs(15)),
         stall: None,
     };
-    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let watchdog = Watchdog::start(child, limits, ctx.cancel.clone());
     let mut text = String::new();
     let read = stdout.take(256).read_to_string(&mut text);
     let finished = watchdog.finish(Duration::from_secs(5));
@@ -126,7 +128,7 @@ const DETECT_FRAMES: u64 = 90;
 /// Decode a backup video and hand its stream to `consume` (with the stream's size).
 /// v3 videos are recognised by their frame headers; anything else goes to the older
 /// (YTSTORE2, YTSTORE1, version 0.2) decoder, which is unchanged.
-pub fn decode<T, F>(file: &Path, cap_secs: Option<u32>, consume: F) -> Result<T>
+pub fn decode<T, F>(file: &Path, cap_secs: Option<u32>, ctx: &Ctx, consume: F) -> Result<T>
 where
     F: FnOnce(u64, &mut dyn Read, &Control) -> Result<T>,
 {
@@ -135,9 +137,9 @@ where
         return Err("Expected a local regular video file".into());
     }
     let file = file.canonicalize()?;
-    match decode_v3(&file, cap_secs, consume)? {
+    match decode_v3(&file, cap_secs, ctx, consume)? {
         Ok(result) => Ok(result),
-        Err(consume) => decode_v2(&file, cap_secs, consume).map_err(|error| {
+        Err(consume) => decode_v2(&file, cap_secs, ctx, consume).map_err(|error| {
             let error = error.to_string();
             // Errors that mean the older decoder couldn't recognise the video either.
             let unrecognised = [
@@ -163,6 +165,7 @@ where
 
 /// The stream of a v3 video, read frame by frame and error-corrected group by group.
 struct V3Stream<'a> {
+    progress: &'a crate::ctx::Progress,
     y4m: Y4m<BufReader<ChildStdout>>,
     sampler: Sampler,
     bytes: Vec<u8>,
@@ -205,6 +208,7 @@ impl Read for V3Stream<'_> {
                 Some(_) => {
                     self.frames += 1;
                     self.watchdog.progress();
+                    self.progress.advance();
                     self.push()?;
                 }
                 None => self.ended = true,
@@ -250,6 +254,7 @@ fn damage_message(
 fn decode_v3<T, F>(
     file: &Path,
     cap_secs: Option<u32>,
+    ctx: &Ctx,
     consume: F,
 ) -> Result<std::result::Result<T, F>>
 where
@@ -291,7 +296,7 @@ where
         total: Some(first),
         stall: Some(STALL),
     };
-    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let watchdog = Watchdog::start(child, limits, ctx.cancel.clone());
     let control = Control {
         watchdog: &watchdog,
         cap,
@@ -313,7 +318,7 @@ where
         Ok(None)
     })();
     let Ok(Some((y4m, profile, header, frames))) = found else {
-        if CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+        if ctx.cancel.is_cancelled() {
             watchdog.abort()?;
             return Err("Cancelled".into());
         }
@@ -321,7 +326,10 @@ where
         return Ok(Err(consume));
     };
     let (width, height) = (y4m.width, y4m.height);
+    ctx.progress.start(profile.frames_for(header.size));
+    ctx.progress.set_done(frames);
     let mut stream = V3Stream {
+        progress: ctx.progress,
         y4m,
         sampler: Sampler::new(&profile, width, height),
         bytes: vec![0; profile.frame_bytes()],
@@ -346,7 +354,7 @@ where
     let error = match result {
         Ok(result) => {
             watchdog.abort()?;
-            report(&profile, frames, &stats);
+            ctx.notify(repair_notice(&profile, frames, &stats));
             return Ok(Ok(result));
         }
         Err(error) => error,
@@ -376,16 +384,14 @@ where
     })
 }
 
-/// One line on stderr about what error correction had to do.
-fn report(profile: &Profile, frames: u64, stats: &crate::layout::Stats) {
-    if stats.corrected == 0 && stats.rebuilt_frames == 0 {
-        eprintln!("Read {frames} frames ({}): no damage found.", profile.name);
-    } else {
-        eprintln!(
-            "Read {frames} frames ({}). Error correction repaired {} bytes and rebuilt {} \
-             missing or unreadable frames; the most damaged part used {}% of its capacity.",
-            profile.name, stats.corrected, stats.rebuilt_frames, stats.worst_percent
-        );
+/// What error correction had to do, for the user.
+fn repair_notice(profile: &Profile, frames: u64, stats: &Stats) -> Notice {
+    Notice::Repair {
+        profile: profile.name,
+        frames,
+        corrected: stats.corrected,
+        rebuilt: stats.rebuilt_frames,
+        worst_percent: stats.worst_percent,
     }
 }
 
@@ -407,10 +413,11 @@ fn timed_out(deadline: Option<Duration>, cap: Option<Duration>) -> Box<dyn std::
 fn decode_v2<T>(
     file: &Path,
     cap_secs: Option<u32>,
+    ctx: &Ctx,
     consume: impl FnOnce(u64, &mut dyn Read, &Control) -> Result<T>,
 ) -> Result<T> {
     let file = file.to_path_buf();
-    let probe = probe(&file);
+    let probe = probe(&file, ctx);
     let rate = probe.as_ref().map(|probe| probe.rate);
     let mut child = Command::new("ffmpeg")
         .args([
@@ -454,13 +461,17 @@ fn decode_v2<T>(
         total: Some(first),
         stall: Some(STALL),
     };
-    let watchdog = Watchdog::start(child, limits, &CANCELLED);
+    let watchdog = Watchdog::start(child, limits, ctx.cancel.clone());
     let control = Control {
         watchdog: &watchdog,
         cap,
         deadline: Cell::new(Some(first)),
     };
-    let mut frames = Frames::new(&mut stdout, &watchdog);
+    let on_frame = || {
+        watchdog.progress();
+        ctx.progress.advance();
+    };
+    let mut frames = Frames::new(&mut stdout, &on_frame);
     let mut header = None;
     let mut changed_rate = None;
     let result = (|| {
@@ -469,13 +480,16 @@ fn decode_v2<T>(
         let size = u64::from_le_bytes(bytes[..8].try_into()?);
         let fps = u32::from_le_bytes(bytes[8..].try_into()?);
         header = Some((size, fps));
+        ctx.progress
+            .start(size.saturating_add(12).div_ceil(FRAME_BYTES as u64));
+        ctx.progress.set_done(1);
         if let Some(rate) =
             rate.filter(|rate| (1..=120).contains(&fps) && (rate - f64::from(fps)).abs() > 0.5)
         {
-            eprintln!(
-                "Warning: the video plays at {rate:.2} fps, but the backup was made at {fps} fps. \
-                 A platform changed the frame rate, which usually makes the backup unrecoverable."
-            );
+            ctx.notify(Notice::FrameRate {
+                video: rate,
+                backup: fps,
+            });
             changed_rate = Some((rate, fps));
         }
         // A flipped high bit in the unauthenticated length shows up here, before any free-space
@@ -572,7 +586,8 @@ fn ended_early(frames: u64, header: Option<(u64, u32)>) -> Box<dyn std::error::E
 
 struct Frames<'a, R> {
     input: R,
-    watchdog: &'a Watchdog,
+    /// Called after each frame (stall timer, progress).
+    on_frame: &'a dyn Fn(),
     pixels: Vec<u8>,
     bytes: [u8; FRAME_BYTES],
     offset: usize,
@@ -583,10 +598,10 @@ struct Frames<'a, R> {
 }
 
 impl<'a, R: Read> Frames<'a, R> {
-    fn new(input: R, watchdog: &'a Watchdog) -> Self {
+    fn new(input: R, on_frame: &'a dyn Fn()) -> Self {
         Self {
             input,
-            watchdog,
+            on_frame,
             pixels: vec![0; WIDTH * HEIGHT],
             bytes: [0; FRAME_BYTES],
             offset: FRAME_BYTES,
@@ -607,7 +622,7 @@ impl<R: Read> Read for Frames<'_, R> {
                 return Err(error);
             }
             self.count += 1;
-            self.watchdog.progress();
+            (self.on_frame)();
             sample_frame(&self.pixels, &mut self.bytes);
             self.offset = 0;
         }
