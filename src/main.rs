@@ -3,6 +3,7 @@ mod compress;
 mod constants;
 mod ctx;
 mod decompress;
+mod encrypted_temp;
 mod encryption;
 mod frames;
 mod layout;
