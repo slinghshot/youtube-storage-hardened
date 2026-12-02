@@ -151,8 +151,9 @@ pub fn decode<T>(
             "0:v:0",
             "-vf",
             "scale=1280:720",
-            "-vsync",
-            "0",
+            // Pass every decoded frame through unchanged (FFmpeg 5.1 or later).
+            "-fps_mode",
+            "passthrough",
             "-pix_fmt",
             "gray",
             "-threads",
