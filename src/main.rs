@@ -235,6 +235,14 @@ fn run() -> Result<()> {
                     let format = classify(&magic, legacy)?;
                     space::require(&temp_dir, size, "the temporary archive")?;
                     match format {
+                        Format::V3 => {
+                            // Checked before the prompt: bounded settings, enough memory.
+                            let header = encryption::V3Header::read(&mut *input)?;
+                            let secret = prompt(control, "Backup passphrase: ", piped)?;
+                            let authenticated = || control.authenticated();
+                            header.decrypt(input, size, &secret, authenticated, &mut zip)?;
+                            Ok(true)
+                        }
                         Format::V2 => {
                             let secret = prompt(control, "Backup passphrase: ", piped)?;
                             let candidates = v2_candidates(&secret);
@@ -357,6 +365,7 @@ fn check_new_path(path: &Path, what: &str) -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 enum Format {
+    V3,
     V2,
     V1,
     Legacy,
@@ -364,7 +373,9 @@ enum Format {
 
 /// Identify the payload from its first eight bytes.
 fn classify(magic: &[u8; 8], legacy: bool) -> Result<Format> {
-    if magic == encryption::MAGIC {
+    if magic == encryption::V3_MAGIC {
+        Ok(Format::V3)
+    } else if magic == encryption::MAGIC {
         Ok(Format::V2)
     } else if magic == encryption::V1_MAGIC {
         Ok(Format::V1)
@@ -456,6 +467,7 @@ mod tests {
 
     #[test]
     fn classifies_backup_formats() {
+        assert_eq!(classify(b"YTSTORE3", false).unwrap(), Format::V3);
         assert_eq!(classify(b"YTSTORE2", false).unwrap(), Format::V2);
         assert_eq!(classify(b"YTSTORE1", false).unwrap(), Format::V1);
         assert_eq!(
