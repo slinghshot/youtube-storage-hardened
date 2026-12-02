@@ -375,7 +375,8 @@ function renderJob(job) {
   }
   const state = job.status.state;
   item.querySelector(".job-name").textContent = job.name;
-  item.querySelector(".job-kind").textContent = job.kind === "backup" ? "Backup" : "Restore";
+  const when = new Date(job.created * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  item.querySelector(".job-kind").textContent = `${job.kind === "backup" ? "Backup" : "Restore"} · ${when}`;
   const pill = item.querySelector(".job-state");
   pill.textContent = STATES[state] || state;
   pill.dataset.state = state;

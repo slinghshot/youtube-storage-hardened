@@ -7,6 +7,7 @@
 
 mod assets;
 mod auth;
+mod history;
 mod jobs;
 mod upload;
 
@@ -111,6 +112,7 @@ impl Drop for PendingVideo {
 
 struct Inner {
     auth: Auth,
+    history: history::History,
     hostname: String,
     /// Encrypted temporary files and uploaded videos go here.
     tmp: PathBuf,
@@ -125,6 +127,78 @@ struct Inner {
 }
 
 impl Inner {
+    /// Remember a finished job in the encrypted history.
+    fn remember(&self, job: &Job) {
+        let Some(key) = self.auth.data_key() else {
+            return;
+        };
+        let (state, error) = match &*job.state.lock().unwrap() {
+            jobs::State::Running => return,
+            jobs::State::Done => ("done", None),
+            jobs::State::Failed(error) => ("failed", Some(error.clone())),
+            jobs::State::Cancelled => ("cancelled", None),
+        };
+        let (video, size) = match &*job.output.lock().unwrap() {
+            Some(Output::Video { path, size }) => (
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+                Some(*size),
+            ),
+            _ => (None, None),
+        };
+        let log: Vec<String> = {
+            let log = job.log.lock().unwrap();
+            log.iter()
+                .skip(log.len().saturating_sub(20))
+                .cloned()
+                .collect()
+        };
+        let entry = history::Entry {
+            id: job.id.clone(),
+            kind: match job.kind {
+                Kind::Backup => "backup",
+                Kind::Restore => "restore",
+            }
+            .into(),
+            name: job.name.clone(),
+            created: job
+                .created
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|age| age.as_secs())
+                .unwrap_or(0),
+            state: state.into(),
+            error,
+            log,
+            video,
+            size,
+        };
+        if let Err(problem) = self.history.record(&key, entry) {
+            job.log
+                .lock()
+                .unwrap()
+                .push(format!("Could not save the history: {problem}"));
+        }
+    }
+
+    /// A past backup's video still on disk: (path, size).
+    fn past_video(&self, entry: &history::Entry) -> Option<(PathBuf, u64)> {
+        let name = entry.video.as_ref()?;
+        // Only plain file names this server made.
+        if name.contains('/') || !name.ends_with(".mp4") {
+            return None;
+        }
+        let path = self.videos.join(name);
+        let size = fs::metadata(&path).ok()?.len();
+        Some((path, size))
+    }
+
+    fn past_jobs(&self) -> Vec<history::Entry> {
+        self.auth
+            .data_key()
+            .and_then(|key| self.history.entries(&key).ok())
+            .unwrap_or_default()
+    }
+
     fn job(&self, id: &str) -> Option<Arc<Job>> {
         self.jobs
             .lock()
@@ -208,6 +282,7 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
     }
     let app = App(Arc::new(Inner {
         auth: Auth::new(config_path, config),
+        history: history::History::new(state.join("history.bin")),
         hostname,
         tmp,
         videos,
@@ -671,6 +746,7 @@ async fn start_backup(State(app): State<App>, Json(request): Json<BackupRequest>
     let reply = job.summary();
     tokio::task::spawn_blocking(move || {
         job.run(|ctx| jobs::back_up(&job, staged.archive, options, passphrase, video, ctx));
+        app.0.remember(&job);
     });
     Json(reply).into_response()
 }
@@ -766,12 +842,13 @@ async fn start_restore(State(app): State<App>, Json(request): Json<RestoreReques
     tokio::task::spawn_blocking(move || {
         job.run(|ctx| jobs::restore(&job, &video.path, &tmp, options, ctx));
         drop(video);
+        app.0.remember(&job);
     });
     Json(reply).into_response()
 }
 
 async fn list_jobs(State(app): State<App>) -> Response {
-    let jobs: Vec<_> = app
+    let mut jobs: Vec<_> = app
         .0
         .jobs
         .lock()
@@ -779,6 +856,37 @@ async fn list_jobs(State(app): State<App>) -> Response {
         .iter()
         .map(|job| job.summary())
         .collect();
+    let live: std::collections::HashSet<String> = jobs
+        .iter()
+        .filter_map(|job| job["id"].as_str().map(str::to_owned))
+        .collect();
+    // Jobs from before a restart, from the encrypted history.
+    for entry in app.0.past_jobs() {
+        if live.contains(&entry.id) {
+            continue;
+        }
+        let download = app
+            .0
+            .past_video(&entry)
+            .map(|(_, size)| json!({ "file": format!("{}.mp4", entry.name), "size": size }));
+        let status = match &entry.error {
+            Some(error) => json!({ "state": entry.state, "error": error }),
+            None => json!({ "state": entry.state }),
+        };
+        jobs.push(json!({
+            "id": entry.id,
+            "kind": entry.kind,
+            "name": entry.name,
+            "created": entry.created,
+            "status": status,
+            "phase": "",
+            "done": 0,
+            "total": 0,
+            "log": entry.log,
+            "download": download,
+            "past": true,
+        }));
+    }
     Json(json!({ "jobs": jobs, "busy": app.0.busy() })).into_response()
 }
 
@@ -793,14 +901,23 @@ async fn cancel_job(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Res
 }
 
 async fn delete_job(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Response {
-    let Some(job) = app.0.job(&id) else {
-        return error(StatusCode::NOT_FOUND, "No such job");
-    };
-    if job.running() {
-        return error(StatusCode::CONFLICT, "Cancel the job first");
+    if let Some(job) = app.0.job(&id) {
+        if job.running() {
+            return error(StatusCode::CONFLICT, "Cancel the job first");
+        }
+        app.0.jobs.lock().unwrap().retain(|other| other.id != id);
+        remove_output(&job);
     }
-    app.0.jobs.lock().unwrap().retain(|other| other.id != id);
-    remove_output(&job);
+    if let Some(entry) = app.0.past_jobs().into_iter().find(|entry| entry.id == id) {
+        if let Some((path, _)) = app.0.past_video(&entry) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if let Some(key) = app.0.auth.data_key() {
+        if let Err(problem) = app.0.history.forget(&key, &id) {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, &problem.to_string());
+        }
+    }
     Json(json!({ "deleted": true })).into_response()
 }
 
@@ -833,7 +950,18 @@ fn attachment(name: &str) -> String {
 /// Download a finished job's video or restored files.
 async fn download(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Response {
     let Some(job) = app.0.job(&id) else {
-        return error(StatusCode::NOT_FOUND, "No such job");
+        // A past backup's video, from the history.
+        let past = app.0.past_jobs().into_iter().find(|entry| entry.id == id);
+        let Some((path, size)) = past.as_ref().and_then(|entry| app.0.past_video(entry)) else {
+            return error(StatusCode::NOT_FOUND, "Nothing to download");
+        };
+        let name = format!("{}.mp4", past.map(|entry| entry.name).unwrap_or_default());
+        return match tokio::fs::File::open(&path).await {
+            Ok(file) => {
+                attachment_response(&name, size, Body::from_stream(ReaderStream::new(file)))
+            }
+            Err(_) => error(StatusCode::NOT_FOUND, "The video is gone"),
+        };
     };
     let (name, length, body) = {
         let output = job.output.lock().unwrap();
@@ -888,6 +1016,10 @@ async fn download(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Respo
             Body::from_stream(ReaderStream::new(reader))
         }
     };
+    attachment_response(&name, length, body)
+}
+
+fn attachment_response(name: &str, length: u64, body: Body) -> Response {
     let mut response = Response::new(body);
     let headers = response.headers_mut();
     headers.insert(
@@ -895,7 +1027,7 @@ async fn download(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Respo
         HeaderValue::from_static("application/octet-stream"),
     );
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    if let Ok(value) = HeaderValue::from_str(&attachment(&name)) {
+    if let Ok(value) = HeaderValue::from_str(&attachment(name)) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     response

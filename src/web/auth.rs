@@ -334,7 +334,6 @@ impl Auth {
     }
 
     /// The data key, once someone has logged in since the server started.
-    #[allow(dead_code)] // Used by the job history.
     pub fn data_key(&self) -> Option<Zeroizing<[u8; 32]>> {
         self.data_key.lock().unwrap().clone()
     }

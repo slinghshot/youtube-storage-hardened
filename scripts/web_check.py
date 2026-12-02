@@ -40,10 +40,11 @@ def check(condition, message):
 
 
 class Server:
-    def __init__(self, state):
+    def __init__(self, state, set_password=True):
         env = dict(os.environ, STATE_DIRECTORY=state)
-        subprocess.run([BINARY, "--passphrase-stdin", "web", "--set-password"], input=PASSWORD.encode(),
-                       env=env, check=True, stdout=subprocess.DEVNULL)
+        if set_password:
+            subprocess.run([BINARY, "--passphrase-stdin", "web", "--set-password"], input=PASSWORD.encode(),
+                           env=env, check=True, stdout=subprocess.DEVNULL)
         self.process = subprocess.Popen([BINARY, "web", "--listen", "127.0.0.1:0"], env=env,
                                         stderr=subprocess.PIPE, stdout=subprocess.DEVNULL)
         line = self.process.stderr.readline().decode()
@@ -219,7 +220,31 @@ def main():
         check(stat.S_IMODE(os.stat(tmp).st_mode) == 0o700 and os.listdir(tmp) == [],
               "staged uploads leave no named files")
 
-        round_trip(server, state, work)
+        docs_job, docs_video, needles = round_trip(server, state, work)
+
+        # Restart: the history comes back (after login) and old videos still download.
+        first_log = server.stop()
+        check(b"q7Zx9" not in first_log and b"docs" not in first_log,
+              "no file name reached the server's log while it ran the jobs")
+        history = open(os.path.join(state, "history.bin"), "rb").read()
+        check(not any(needle in history for needle in needles), "the history file holds no names or data")
+        server = Server(state, set_password=False)
+        check(server.request("GET", "/api/jobs")[0] == 401, "after a restart, the history needs a login")
+        server.login("second password")
+        jobs = server.request("GET", "/api/jobs")[2]["jobs"]
+        past = {job["id"]: job for job in jobs}
+        check(all(job.get("past") for job in jobs) and docs_job in past
+              and past[docs_job]["name"] == "docs" and past[docs_job]["status"]["state"] == "done",
+              "past jobs come back from the encrypted history")
+        status, headers, again = server.request("GET", f"/api/jobs/{docs_job}/download", raw=True)
+        check(status == 200 and again == docs_video and headers["Content-Disposition"].endswith("docs.mp4"),
+              "a past backup's video still downloads")
+        restores = [job for job in jobs if job["kind"] == "restore"]
+        check(restores and all(job["download"] is None for job in restores),
+              "past restores show their result, but their files are gone with the old key")
+        status, _, _ = server.request("DELETE", f"/api/jobs/{docs_job}", headers=CSRF)
+        jobs = server.request("GET", "/api/jobs")[2]["jobs"]
+        check(status == 200 and docs_job not in {job["id"] for job in jobs}, "past jobs can be deleted")
 
         server.cookie = None
         for _ in range(5):
@@ -248,6 +273,7 @@ def round_trip(server, state, work):
 
     status, _, job = server.backup(files, "long enough passphrase")
     check(status == 200 and job["kind"] == "backup", "a backup job starts")
+    docs_id = job["id"]
     status, _, _ = server.backup([("x", b"y", None)], "another passphrase")
     check(status == 409, "only one job runs at a time")
     done = server.wait(job["id"], during=watch)
@@ -343,6 +369,7 @@ def round_trip(server, state, work):
     status, _, _ = server.request("DELETE", f"/api/jobs/{single['id']}", headers=CSRF)
     check(status == 200 and len(os.listdir(videos)) == before - 1, "deleting a job deletes its video")
     check(not leaks(state, needles), "nothing readable is left on disk")
+    return docs_id, video, needles
 
 
 if __name__ == "__main__":
