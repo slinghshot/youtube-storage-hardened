@@ -370,7 +370,29 @@ $("restore-form").addEventListener("submit", async (event) => {
   }
 });
 
+// ---- Download a YouTube video -----------------------------------------------------------------
+
+$("download-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const status = $("download-status");
+  const button = $("download-start");
+  button.disabled = true;
+  status.textContent = "Starting…";
+  try {
+    await api("POST", "/api/downloads", { url: $("download-link").value.trim() });
+    event.target.reset();
+    status.textContent = "";
+    selectTab("jobs");
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 // ---- Jobs ----------------------------------------------------------------------------------
+
+const KINDS = { backup: "Backup", restore: "Restore", download: "YouTube download" };
 
 const STATES = { running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" };
 let polling = null;
@@ -391,7 +413,7 @@ function renderJob(job) {
   const state = job.status.state;
   item.querySelector(".job-name").textContent = job.name;
   const when = new Date(job.created * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-  item.querySelector(".job-kind").textContent = `${job.kind === "backup" ? "Backup" : "Restore"} · ${when}`;
+  item.querySelector(".job-kind").textContent = `${KINDS[job.kind] || job.kind} · ${when}`;
   const pill = item.querySelector(".job-state");
   pill.textContent = STATES[state] || state;
   pill.dataset.state = state;

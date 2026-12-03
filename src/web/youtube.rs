@@ -1,5 +1,5 @@
-//! Restoring straight from a YouTube link: yt-dlp downloads the best video stream into the
-//! job's own temporary folder.
+//! Fetching YouTube videos with yt-dlp, into a job's own temporary folder: the best video
+//! stream to restore a backup from a link, or a playable copy to download to your computer.
 //!
 //! Only YouTube video links are accepted, and yt-dlp never sees the link as typed: it gets a
 //! canonical `https://www.youtube.com/watch?v=ID` on stdin (so it isn't in any command line),
@@ -46,7 +46,7 @@ pub fn video_id(link: &str) -> std::result::Result<String, &'static str> {
                 _ => None,
             }
         }
-        _ => return Err("Only YouTube links can be restored"),
+        _ => return Err("Only YouTube links are supported"),
     };
     let id = candidate.unwrap_or_default();
     if id.len() == 11
@@ -60,6 +60,38 @@ pub fn video_id(link: &str) -> std::result::Result<String, &'static str> {
     }
 }
 
+/// What to fetch.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fetch {
+    /// The best video stream alone: what a restore reads.
+    BackupVideo,
+    /// The best video and audio, merged into one playable file.
+    Playable,
+}
+
+/// A finished download.
+pub struct Downloaded {
+    pub file: PathBuf,
+    /// The video's title, if yt-dlp reported it.
+    pub title: Option<String>,
+}
+
+/// A title as part of a file name: no folders or control characters, and not too long.
+pub fn file_title(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(150)
+        .collect();
+    clean.trim().trim_start_matches('.').trim().to_owned()
+}
+
 /// The percentage in one of our progress lines.
 fn percent(line: &str) -> Option<f64> {
     line.strip_prefix("progress ")?
@@ -69,15 +101,19 @@ fn percent(line: &str) -> Option<f64> {
         .ok()
 }
 
-/// Download video `id` into `dir` (which this job owns), at most `max_bytes`. Returns the
-/// downloaded file.
+/// Download video `id` into `dir` (which this job owns), at most `max_bytes`.
 pub fn download(
     id: &str,
     dir: &Path,
     max_bytes: u64,
+    fetch: Fetch,
     progress: &Progress,
     ctx: &Ctx,
-) -> Result<PathBuf> {
+) -> Result<Downloaded> {
+    let format = match fetch {
+        Fetch::BackupVideo => "bv*/b",
+        Fetch::Playable => "bv*+ba/b",
+    };
     let child = Command::new("yt-dlp")
         .args([
             "--ignore-config",
@@ -92,11 +128,14 @@ pub fn download(
             "--progress-template",
             "download:progress %(progress._percent_str)s",
             "--format",
-            "bv*/b",
+            format,
             "--max-filesize",
             &max_bytes.to_string(),
+            // Labelled, so the file and title can't be mistaken for each other.
             "--print",
-            "after_move:filepath",
+            "after_move:file:%(filepath)s",
+            "--print",
+            "after_move:title:%(title)s",
             // The folder is given separately: --output is a template, where % is special.
             "--paths",
         ])
@@ -132,14 +171,16 @@ pub fn download(
     };
     let watchdog = Watchdog::start(child, limits, ctx.cancel.clone());
     progress.start(100);
-    let mut file = None;
+    let (mut file, mut title) = (None, None);
     for line in BufReader::new(stdout).lines() {
         let line = line?;
         watchdog.progress();
         if let Some(percent) = percent(&line) {
             progress.set_done(percent.clamp(0.0, 100.0) as u64);
-        } else if !line.trim().is_empty() {
-            file = Some(PathBuf::from(line.trim()));
+        } else if let Some(path) = line.strip_prefix("file:") {
+            file = Some(PathBuf::from(path.trim()));
+        } else if let Some(name) = line.strip_prefix("title:") {
+            title = Some(name.trim().to_owned());
         }
     }
     let outcome = watchdog.finish(Duration::from_secs(10))?;
@@ -156,7 +197,10 @@ pub fn download(
     if canonical.parent() != Some(&dir.canonicalize()?) || !canonical.is_file() {
         return Err("yt-dlp reported an unexpected file".into());
     }
-    Ok(canonical)
+    Ok(Downloaded {
+        file: canonical,
+        title,
+    })
 }
 
 #[cfg(test)]
@@ -193,6 +237,14 @@ mod tests {
         ] {
             assert!(video_id(link).is_err(), "{link}");
         }
+    }
+
+    #[test]
+    fn titles_become_safe_file_names() {
+        assert_eq!(file_title("My backup: part 1/2"), "My backup: part 1_2");
+        assert_eq!(file_title("..\\..\\x\nend"), "_.._x_end");
+        assert_eq!(file_title("  .hidden "), "hidden");
+        assert_eq!(file_title(&"é".repeat(300)).chars().count(), 150);
     }
 
     #[test]

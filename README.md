@@ -23,9 +23,10 @@ Open `http://<this machine's name or IP address>:8765` and log in.
 
 - **Create backup:** drop files or a folder onto the page, or choose them; pick the video size (4K unless you have a reason to change it) and an optional soundtrack; enter a passphrase twice. The files upload, the server makes the video, and the **Jobs** tab offers it for download. Upload that video to YouTube.
 - **Restore:** choose a downloaded backup video and enter its passphrase. **Advanced** has the options for version 0.2 backups. You get the restored file, or a ZIP of the restored folder.
+- **Download video:** paste a YouTube link and the server fetches the best quality (video and sound) with yt-dlp; **Jobs** then offers the file, named after the video's title. Use it to keep offline copies of your backup videos. Only download videos you have the right to keep.
 - **Jobs:** progress, **Cancel**, what error correction repaired, and downloads. Backup videos stay a week and restored files a day; the list survives restarts.
 
-The page needs FFmpeg on the server, and about 512 MiB of free memory per backup or restore. Restoring from a YouTube link also needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [Deno](https://deno.com) on the server. Folder uploads leave out empty folders, and browsers don't send the executable bit.
+The page needs FFmpeg on the server, and about 512 MiB of free memory per backup or restore. Restoring from or downloading a YouTube link also needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [Deno](https://deno.com) on the server. Folder uploads leave out empty folders, and browsers don't send the executable bit.
 
 ### Start on boot
 

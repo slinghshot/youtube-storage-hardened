@@ -25,6 +25,7 @@
     <nav aria-label="Sections">
       <button type="button" data-tab="backup">Create backup</button>
       <button type="button" data-tab="restore">Restore</button>
+      <button type="button" data-tab="download">Download video</button>
       <button type="button" data-tab="jobs">Jobs <span id="jobs-badge" class="badge" hidden></span></button>
       <button type="button" data-tab="settings">Settings</button>
     </nav>
@@ -113,6 +114,17 @@
         <button type="submit" id="restore-start">Restore</button>
         <progress id="restore-progress" max="1" value="0" hidden></progress>
         <p class="status" id="restore-status" role="status"></p>
+      </form>
+    </section>
+
+    <section id="tab-download" class="tab narrow" hidden>
+      <h2>Download a YouTube video</h2>
+      <form id="download-form" class="card">
+        <label for="download-link">YouTube link</label>
+        <input type="url" id="download-link" placeholder="https://youtu.be/…" autocomplete="off" required>
+        <p class="note">The server fetches the best quality (video and sound) with yt-dlp. When it's done, download the file from <strong>Jobs</strong>. Keep a copy of your backup videos this way, or restore one later from the file.</p>
+        <button type="submit" id="download-start">Fetch video</button>
+        <p class="status" id="download-status" role="status"></p>
       </form>
     </section>
 
