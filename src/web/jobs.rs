@@ -30,6 +30,8 @@ const LOG_LINES: usize = 500;
 pub enum Kind {
     Backup,
     Restore,
+    /// A YouTube video fetched for download.
+    Download,
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -45,6 +47,12 @@ pub enum State {
 pub enum Output {
     /// A new backup video, passphrase-encrypted, in the videos folder.
     Video { path: PathBuf, size: u64 },
+    /// A video fetched from YouTube, in the videos folder, and its download name.
+    File {
+        path: PathBuf,
+        size: u64,
+        name: String,
+    },
     /// A restored archive, kept encrypted under an in-memory key.
     Archive {
         archive: Box<EncryptedReader>,
@@ -143,6 +151,9 @@ impl Job {
                 Output::Video { size, .. } => {
                     serde_json::json!({ "size": size, "file": self.download_name(output) })
                 }
+                Output::File { size, name, .. } => {
+                    serde_json::json!({ "size": size, "file": name })
+                }
                 Output::Archive { archive, single } => serde_json::json!({
                     "size": single.as_ref().map_or(archive.len(), |single| single.size),
                     "file": self.download_name(output),
@@ -166,6 +177,7 @@ impl Job {
     pub fn download_name(&self, output: &Output) -> String {
         match output {
             Output::Video { .. } => format!("{}.mp4", self.name),
+            Output::File { name, .. } => name.clone(),
             Output::Archive {
                 single: Some(single),
                 ..

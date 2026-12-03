@@ -97,12 +97,21 @@ function startServer() {
   await zipDownload.saveAs(zip);
   console.log("restore download name:", zipDownload.suggestedFilename(), fs.statSync(zip).size, "bytes");
 
+  // The Download video tab refuses links that aren't YouTube's.
+  await page.click("nav [data-tab=download]");
+  await page.fill("#download-link", "https://example.com/video");
+  await page.click("#download-start");
+  await page.waitForFunction(() => document.getElementById("download-status").textContent.includes("YouTube"));
+  // That refusal is a 400 the browser logs; it's expected.
+  problems.splice(0, problems.length, ...problems.filter((p) => !p.includes("400")));
+  await page.screenshot({ path: path.join(work, "6-download-tab.png"), fullPage: true });
+
   // Narrow screen.
   await page.setViewportSize({ width: 390, height: 800 });
   await page.click("nav [data-tab=backup]");
-  await page.screenshot({ path: path.join(work, "6-mobile.png"), fullPage: true });
+  await page.screenshot({ path: path.join(work, "7-mobile.png"), fullPage: true });
   await page.click("nav [data-tab=jobs]");
-  await page.screenshot({ path: path.join(work, "7-mobile-jobs.png"), fullPage: true });
+  await page.screenshot({ path: path.join(work, "8-mobile-jobs.png"), fullPage: true });
 
   await browser.close();
   server.kill();

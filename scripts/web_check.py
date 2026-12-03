@@ -42,15 +42,16 @@ def check(condition, message):
 FAKE_YTDLP = r"""#!/bin/sh
 # A stand-in yt-dlp: fails unless called the way the server must call it, then "downloads"
 # $FAKE_VIDEO.
-paths=""; output=""; seen=""
+paths=""; output=""; seen=""; format=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --paths) paths=$2; shift ;;
     --output) output=$2; shift ;;
+    --format) format=$2; shift ;;
     --ignore-config|--no-playlist|--no-cache-dir) seen="$seen $1" ;;
     --use-extractors) [ "$2" = youtube ] && seen="$seen $1"; shift ;;
     --batch-file) [ "$2" = - ] && seen="$seen $1"; shift ;;
-    --max-downloads|--progress-template|--format|--max-filesize|--print) shift ;;
+    --max-downloads|--progress-template|--max-filesize|--print) shift ;;
   esac
   shift
 done
@@ -64,7 +65,13 @@ file="$paths/$(echo "$output" | sed 's/%(ext)s/mp4/')"
 echo "progress  50.0%"
 cp "$FAKE_VIDEO" "$file"
 echo "progress 100.0%"
-echo "$file"
+echo "file:$file"
+# Restores fetch the video stream only; downloads fetch video and sound.
+case "$format" in
+  "bv*/b") echo "title:A backup" ;;
+  "bv*+ba/b") echo 'title:Holiday: part 1/2 "final"' ;;
+  *) echo "unexpected format $format" >&2; exit 4 ;;
+esac
 """
 
 
@@ -370,6 +377,20 @@ def round_trip(server, state, work):
           and restored == {path: data for path, data, _ in files},
           "a backup restores from a YouTube link (yt-dlp called hardened, link on stdin)")
     check(os.listdir(os.path.join(state, "tmp")) == [], "the link download leaves nothing behind")
+
+    status, _, data = server.request("POST", "/api/downloads", {"url": "https://example.com/v"}, CSRF)
+    check(status == 400, "only YouTube links can be fetched")
+    status, _, job = server.request("POST", "/api/downloads", {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}, CSRF)
+    done = server.wait(job["id"])
+    status, headers, data = server.request("GET", f"/api/jobs/{job['id']}/download", raw=True)
+    disposition = headers.get("Content-Disposition", "")
+    check(done["status"]["state"] == "done" and done["kind"] == "download" and data == video
+          and disposition.startswith("attachment;") and "Holiday" in disposition
+          and disposition.endswith("Holiday%3A%20part%201_2%20%22final%22.mp4"),
+          "a YouTube video downloads to the browser, named after its title (made safe)")
+    check(os.listdir(os.path.join(state, "tmp")) == [], "the fetch leaves no partial files")
+    status, _, _ = server.request("DELETE", f"/api/jobs/{job['id']}", headers=CSRF)
+    check(status == 200, "a fetched video can be deleted")
 
     fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures", "videos")
     crafted = open(os.path.join(fixtures, "v0.2-crafted.mp4"), "rb").read()

@@ -28,6 +28,9 @@ pub struct Entry {
     /// A backup's video in the videos folder, while it is kept.
     pub video: Option<String>,
     pub size: Option<u64>,
+    /// The name the file downloads as (newer entries).
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 pub struct History {
@@ -146,6 +149,7 @@ mod tests {
             log: vec!["Read 32 frames (720p): no damage found.".into()],
             video: Some("abc.mp4".into()),
             size: Some(10),
+            file: None,
         }
     }
 
