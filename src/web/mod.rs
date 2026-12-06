@@ -139,13 +139,20 @@ impl Inner {
             jobs::State::Failed(error) => ("failed", Some(error.clone())),
             jobs::State::Cancelled => ("cancelled", None),
         };
-        let (video, size) = match &*job.output.lock().unwrap() {
+        let (video, size, file) = match &*job.output.lock().unwrap() {
             Some(Output::Video { path, size }) => (
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned()),
                 Some(*size),
+                Some(format!("{}.mp4", job.name)),
             ),
-            _ => (None, None),
+            Some(Output::File { path, size, name }) => (
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+                Some(*size),
+                Some(name.clone()),
+            ),
+            _ => (None, None, None),
         };
         let log: Vec<String> = {
             let log = job.log.lock().unwrap();
@@ -159,6 +166,7 @@ impl Inner {
             kind: match job.kind {
                 Kind::Backup => "backup",
                 Kind::Restore => "restore",
+                Kind::Download => "download",
             }
             .into(),
             name: job.name.clone(),
@@ -172,6 +180,7 @@ impl Inner {
             log,
             video,
             size,
+            file,
         };
         if let Err(problem) = self.history.record(&key, entry) {
             job.log
@@ -185,7 +194,10 @@ impl Inner {
     fn past_video(&self, entry: &history::Entry) -> Option<(PathBuf, u64)> {
         let name = entry.video.as_ref()?;
         // Only plain file names this server made.
-        if name.contains('/') || !name.ends_with(".mp4") {
+        let known = [".mp4", ".webm", ".mkv"]
+            .iter()
+            .any(|extension| name.ends_with(extension));
+        if name.contains('/') || name.starts_with('.') || !known {
             return None;
         }
         let path = self.videos.join(name);
@@ -230,7 +242,7 @@ impl Inner {
         self.jobs.lock().unwrap().retain(|job| {
             let keep = job.running()
                 || match job.kind {
-                    Kind::Backup => job.started.elapsed() < VIDEO_KEPT,
+                    Kind::Backup | Kind::Download => job.started.elapsed() < VIDEO_KEPT,
                     Kind::Restore => job.started.elapsed() < RESTORE_KEPT,
                 };
             if !keep {
@@ -253,11 +265,21 @@ impl Inner {
     }
 }
 
-/// Delete a job's video, or drop its restored archive.
+/// Delete a job's video or downloaded file, or drop its restored archive.
 fn remove_output(job: &Job) {
-    if let Some(Output::Video { path, .. }) = job.output.lock().unwrap().take() {
+    if let Some(Output::Video { path, .. } | Output::File { path, .. }) =
+        job.output.lock().unwrap().take()
+    {
         let _ = fs::remove_file(path);
     }
+}
+
+/// The download name of a past job's file.
+fn past_file_name(entry: &history::Entry) -> String {
+    entry
+        .file
+        .clone()
+        .unwrap_or_else(|| format!("{}.mp4", entry.name))
 }
 
 #[derive(Clone)]
@@ -324,6 +346,7 @@ fn router(app: App) -> Router {
             post(upload_video).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/restores", post(start_restore))
+        .route("/api/downloads", post(start_download))
         .route("/api/jobs", get(list_jobs))
         .route("/api/jobs/{id}", axum::routing::delete(delete_job))
         .route("/api/jobs/{id}/cancel", post(cancel_job))
@@ -879,12 +902,70 @@ async fn start_restore(State(app): State<App>, Json(request): Json<RestoreReques
                     let room = space::available(&tmp)
                         .unwrap_or(u64::MAX)
                         .saturating_sub(1 << 30);
-                    let video = youtube::download(&id, &folder, room, &job.progress, ctx)?;
-                    jobs::restore(&job, &video, &tmp, options, ctx)
+                    let fetch = youtube::Fetch::BackupVideo;
+                    let video = youtube::download(&id, &folder, room, fetch, &job.progress, ctx)?;
+                    jobs::restore(&job, &video.file, &tmp, options, ctx)
                 });
                 let _ = fs::remove_dir_all(&folder);
             }
         }
+        app.0.remember(&job);
+    });
+    Json(reply).into_response()
+}
+
+#[derive(Deserialize)]
+struct DownloadRequest {
+    url: String,
+}
+
+/// Fetch a YouTube video (best video and audio, merged) for download to the browser.
+async fn start_download(State(app): State<App>, Json(request): Json<DownloadRequest>) -> Response {
+    let id = match youtube::video_id(&request.url) {
+        Ok(id) => id,
+        Err(problem) => return error(StatusCode::BAD_REQUEST, problem),
+    };
+    if app.0.busy() {
+        return error(StatusCode::CONFLICT, "Another job is running");
+    }
+    let job = Job::new(random_id(), Kind::Download, id.clone());
+    app.0.jobs.lock().unwrap().insert(0, job.clone());
+    let (tmp, videos) = (app.0.tmp.clone(), app.0.videos.clone());
+    let reply = job.summary();
+    tokio::task::spawn_blocking(move || {
+        // The job's own folder, so partial downloads go with it.
+        let folder = tmp.join(&job.id);
+        job.run(|ctx| {
+            private_dir(&folder)?;
+            job.set_phase("Downloading the video");
+            let room = space::available(&videos)
+                .unwrap_or(u64::MAX)
+                .saturating_sub(1 << 30);
+            let fetch = youtube::Fetch::Playable;
+            let fetched = youtube::download(&id, &folder, room, fetch, &job.progress, ctx)?;
+            let extension = fetched
+                .file
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| matches!(*extension, "mp4" | "webm" | "mkv"))
+                .unwrap_or("mp4")
+                .to_owned();
+            // Kept like a backup video, under a random name.
+            let stored = videos.join(format!("{}.{extension}", random_id()));
+            fs::rename(&fetched.file, &stored)?;
+            let title = fetched
+                .title
+                .as_deref()
+                .map(youtube::file_title)
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| id.clone());
+            Ok(Output::File {
+                size: fs::metadata(&stored)?.len(),
+                path: stored,
+                name: format!("{title}.{extension}"),
+            })
+        });
+        let _ = fs::remove_dir_all(&folder);
         app.0.remember(&job);
     });
     Json(reply).into_response()
@@ -911,7 +992,7 @@ async fn list_jobs(State(app): State<App>) -> Response {
         let download = app
             .0
             .past_video(&entry)
-            .map(|(_, size)| json!({ "file": format!("{}.mp4", entry.name), "size": size }));
+            .map(|(_, size)| json!({ "file": past_file_name(&entry), "size": size }));
         let status = match &entry.error {
             Some(error) => json!({ "state": entry.state, "error": error }),
             None => json!({ "state": entry.state }),
@@ -998,7 +1079,7 @@ async fn download(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Respo
         let Some((path, size)) = past.as_ref().and_then(|entry| app.0.past_video(entry)) else {
             return error(StatusCode::NOT_FOUND, "Nothing to download");
         };
-        let name = format!("{}.mp4", past.map(|entry| entry.name).unwrap_or_default());
+        let name = past.as_ref().map(past_file_name).unwrap_or_default();
         return match tokio::fs::File::open(&path).await {
             Ok(file) => {
                 attachment_response(&name, size, Body::from_stream(ReaderStream::new(file)))
@@ -1013,7 +1094,7 @@ async fn download(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Respo
         };
         let name = job.download_name(output);
         match output {
-            Output::Video { path, size } => {
+            Output::Video { path, size } | Output::File { path, size, .. } => {
                 let path = path.clone();
                 (name, *size, Err(path))
             }
