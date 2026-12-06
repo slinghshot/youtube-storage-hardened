@@ -29,9 +29,9 @@ if ! PATH=$service_path command -v ffmpeg >/dev/null; then
     echo "Warning: FFmpeg is not installed (for example: apt install ffmpeg)." >&2
 fi
 if ! PATH=$service_path command -v yt-dlp >/dev/null; then
-    echo "Note: yt-dlp is not installed system-wide, so restoring from YouTube links won't" \
-        "work. Install the yt-dlp binary and Deno (which YouTube downloads need) into" \
-        "/usr/local/bin to enable it." >&2
+    echo "Note: yt-dlp is not installed system-wide, so restoring from or downloading" \
+        "YouTube links won't work. Install the yt-dlp binary and Deno (which YouTube" \
+        "downloads need) into /usr/local/bin to enable them." >&2
 fi
 
 # Swap that isn't encrypted (or in RAM, like zram) can receive data the server holds in memory.

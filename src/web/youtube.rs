@@ -150,12 +150,15 @@ pub fn download(
     let mut child = match child {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(
-                "yt-dlp isn't installed on the server. Install it (and Deno, which \
-                        YouTube downloads now need), or download the video yourself and \
-                        upload it."
-                    .into(),
-            )
+            let missing = "yt-dlp isn't installed on the server. Install it, and Deno, which \
+                           YouTube downloads now need";
+            return Err(match fetch {
+                Fetch::BackupVideo => {
+                    format!("{missing}. Or download the video yourself and upload it.")
+                }
+                Fetch::Playable => format!("{missing}."),
+            }
+            .into());
         }
         Err(error) => return Err(error.into()),
     };
